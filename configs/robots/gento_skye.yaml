@@ -27,3 +27,8 @@ variant_choices:
   Robot: [none, robot]
   Sensor: [none, orbecc_335lg]
 physics_hz: 200
+ros2:
+  robot: gento_skye
+  mode: demo
+  namespace: ""
+  enable_gripper: false

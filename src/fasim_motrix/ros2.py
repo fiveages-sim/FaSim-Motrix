@@ -414,6 +414,45 @@ def _read_wbc_task_frames(
     return frames
 
 
+def _filter_broadcaster_joints(yaml_path: str | Path, urdf_xml: str) -> None:
+    """Drop joints the emitted URDF removed from joint_state_broadcaster.
+
+    Some descriptions (Gento) keep gripper joints in the broadcaster config
+    after emit strips them from the planning URDF; activating the broadcaster
+    then fails on the missing state interface.
+    """
+    if not yaml_path:
+        return
+    import xml.etree.ElementTree as ET
+
+    import yaml
+
+    try:
+        root = ET.fromstring(urdf_xml)
+        urdf_joints = {
+            str(j.get("name")) for j in root.findall("joint") if j.get("name")
+        }
+        path = Path(yaml_path)
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        params = (data.get("joint_state_broadcaster") or {}).get(
+            "ros__parameters"
+        ) or {}
+        joints = params.get("joints")
+        if not joints:
+            return
+        filtered = [str(j) for j in joints if str(j) in urdf_joints]
+        if len(filtered) == len(joints):
+            return
+        params["joints"] = filtered
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        print(
+            "ros2-control: broadcaster filtered to URDF joints "
+            f"({len(filtered)} of {len(joints)})"
+        )
+    except Exception as exc:
+        print(f"ros2-control: broadcaster filter skipped: {exc}")
+
+
 def setup_ros2_control(
     args,
     model,
@@ -440,7 +479,14 @@ def setup_ros2_control(
 
     stem = (
         getattr(args, "ros2_robot", "") or ""
-    ).strip() or (ros2_profile.robot if ros2_profile else "") or "cr5"
+    ).strip() or (ros2_profile.robot if ros2_profile else "")
+    if not stem:
+        if ros2_profile is not None:
+            raise SystemExit(
+                "--ros2-control: profile has no ros2.robot; add one or pass "
+                "--ros2-robot"
+            )
+        stem = "cr5"
     mode = (
         getattr(args, "ros2_mode", "") or ""
     ).strip() or (ros2_profile.mode if ros2_profile else "demo")
@@ -497,6 +543,7 @@ def setup_ros2_control(
 
     urdf_path = Path(payload["robot_description_path"])
     urdf_xml = urdf_path.read_text(encoding="utf-8")
+    _filter_broadcaster_joints(payload.get("yaml_path", ""), urdf_xml)
     if joint_limits_out is not None:
         joint_limits_out.update(read_urdf_joint_limits(urdf_path))
     ns = payload.get("namespace") or namespace or ""

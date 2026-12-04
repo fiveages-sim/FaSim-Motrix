@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["motrixsim[gpu]"]
-ros2 = []
+ros2 = ["lark"]
 dev = ["pytest>=8"]
 
 [project.scripts]
