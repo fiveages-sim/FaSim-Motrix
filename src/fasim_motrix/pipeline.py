@@ -21,7 +21,11 @@ from fasim_motrix.ground import (
     fix_isaac_grid_ground,
     scene_needs_infinite_ground,
 )
-from fasim_motrix.joints import apply_mimic_equalities, remount_non_rigid_joint_bodies
+from fasim_motrix.joints import (
+    apply_joint_axis_overrides,
+    apply_mimic_equalities,
+    remount_non_rigid_joint_bodies,
+)
 from fasim_motrix.materials import (
     bake_material_input_connections,
     convert_gltf_materials,
@@ -34,7 +38,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 8
+_PREPARE_CACHE_VERSION = 11
 
 
 def _prepared_cache_root() -> Path | None:
@@ -159,6 +163,7 @@ def prepare_usd(
         bake_material_input_connections(flat) if options.bake_material_inputs else 0
     )
     omnipbr = normalize_omnipbr_shader_ids(flat) if options.normalize_omnipbr_ids else 0
+    axis_overrides = apply_joint_axis_overrides(flat, options.joint_axes)
     colliders = fix_unsupported_mesh_collisions(flat) if options.fix_mesh_collisions else 0
     wheel_guide = (
         mark_wheel_collisions_as_guide(flat) if options.hide_wheel_collision_visuals else 0
@@ -175,7 +180,7 @@ def prepare_usd(
         f"prepared: remount={remounted} uninstance={uninstanced} "
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
-        f"fail={cloud['failed']}) colliders={colliders} wheel_guide={wheel_guide} "
+        f"fail={cloud['failed']}) axes={axis_overrides} colliders={colliders} wheel_guide={wheel_guide} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
         f"emission={ground['emission_disabled']}, lights={ground['lights_fixed']}) "
         f"in {time.perf_counter() - t0:.1f}s -> {out}"

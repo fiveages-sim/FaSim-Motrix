@@ -1,0 +1,28 @@
+key: realman_aidal
+label: Realman AIDA-L
+robot_usd: robots/humanoid/Realman/AIDAL/Realman_AIDAL.usda
+env_dir: robots/humanoid/Realman/AIDAL/env
+robot_prim_name: Realman_AIDAL
+default_env: fiveages
+variant_defaults:
+  Physics: physx
+  Chassis: Woosh_AGV
+  Arm_Left: RM75
+  Arm_Right: RM75
+  ROS: none
+  Robot: none
+  Sensor: sensors
+variant_env_overrides:
+  ROS: none
+  Sensor: sensors
+variant_cli: [Physics, Chassis, Arm_Left, Arm_Right, ROS, Robot, Sensor]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  Chassis: [Woosh_AGV, None]
+  Arm_Left: [RM75, None]
+  Arm_Right: [RM75, None]
+  ROS: [none, enable, fiveages]
+  Robot: [none, robot]
+  Sensor: [sensors, none]
+pip_cameras: [chassis_camera]
+physics_hz: 200

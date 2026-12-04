@@ -1,0 +1,29 @@
+key: gento_skye
+label: Gento Skye
+robot_usd: robots/humanoid/Gento/Skye/Skye.usda
+env_dir: robots/humanoid/Gento/Skye/env
+robot_prim_name: Skye
+default_env: fiveages
+variant_defaults:
+  Physics: physx
+  Chassis: LinkhouS2_V2
+  Arm_Left: None
+  Arm_Right: None
+  ROS: none
+  Robot: none
+  Sensor: orbecc_335lg
+variant_env_overrides:
+  ROS: none
+  Arm_Left: None
+  Arm_Right: None
+  Sensor: orbecc_335lg
+variant_cli: [Physics, Chassis, Arm_Left, Arm_Right, ROS, Robot, Sensor]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  Chassis: [LinkhouS2_V2, None]
+  Arm_Left: [M6_CCS, None]
+  Arm_Right: [M6_CCS, None]
+  ROS: [none, enable, fiveages]
+  Robot: [none, robot]
+  Sensor: [none, orbecc_335lg]
+physics_hz: 200

@@ -12,7 +12,19 @@ import pytest
 
 from fasim_motrix.registry import load_all_profiles
 
-EXPECTED_KEYS = {"cr5", "galbot_golf", "unitree_g1d", "zerith_h1"}
+EXPECTED_KEYS = {
+    "cr5",
+    "fiveages_s2",
+    "fiveages_w1",
+    "fiveages_w2",
+    "fiveages_wce3",
+    "galbot_golf",
+    "gento_luna",
+    "gento_skye",
+    "realman_aidal",
+    "unitree_g1d",
+    "zerith_h1",
+}
 
 
 def _profiles():
@@ -106,3 +118,10 @@ def test_wheeled_humanoids_use_differential_drive():
         assert chassis.wheel_radius == pytest.approx(radius), key
         spec = profiles[key].to_spec(Path("."))
         assert tuple(spec.wheel_velocity_joints) == wheels, key
+
+
+def test_prepare_joint_axis_overrides_are_wired():
+    wce3 = _profiles()["fiveages_wce3"]
+    assert wce3.joint_axes == {"body_joint4": "Z"}
+    spec = wce3.to_spec(Path("."))
+    assert spec.prepare.joint_axes == {"body_joint4": "Z"}

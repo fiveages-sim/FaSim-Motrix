@@ -1,0 +1,22 @@
+key: fiveages_w1
+label: FiveAges W1
+robot_usd: robots/humanoid/FiveAges/Gen1/W1/W1.usda
+robot_prim_name: W1
+variant_defaults:
+  Physics: physx
+  Chassis: default
+  Arm_Left: AR5_SRS
+  Arm_Right: AR5_SRS
+  ROS: none
+  Robot: none
+  Sensor: none
+variant_cli: [Physics, Chassis, Arm_Left, Arm_Right, ROS, Robot, Sensor]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  Chassis: [default, q1, None]
+  Arm_Left: [AR5_SRS, AR5_CCS_V1, None]
+  Arm_Right: [AR5_SRS, AR5_CCS_V1, None]
+  ROS: [none, enable, fiveages]
+  Robot: [none, robot]
+  Sensor: [none, sensors]
+physics_hz: 200

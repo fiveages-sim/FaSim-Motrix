@@ -1,0 +1,29 @@
+key: fiveages_w2
+label: FiveAges W2
+robot_usd: robots/humanoid/FiveAges/Gen2/W2/FiveAges_W2.usda
+robot_prim_name: FiveAges_W2
+variant_defaults:
+  Physics: physx
+  Visual: default
+  Torso: default
+  Head: v1
+  Chassis: LinkhouS2_V2
+  Arm_Left: M6_CCS
+  Arm_Right: M6_CCS
+  ROS: none
+  Robot: none
+  Sensor: none
+variant_cli: [Physics, Visual, Torso, Head, Chassis, Arm_Left, Arm_Right, ROS, Robot, Sensor]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  Visual: [default, white, anigon]
+  Torso: [default, None]
+  Head: [v1, None]
+  Chassis: [LinkhouS2_V2, LinkhouS2_V1, None]
+  Arm_Left: [M6_CCS, M20S_CCS, AR5_CCS_V2, ART7, None]
+  Arm_Right: [M6_CCS, M20S_CCS, AR5_CCS_V2, ART7, None]
+  ROS: [none, enable, fiveages]
+  Robot: [none, robot, fiveages_w2, fiveages_w2r]
+  Sensor: [none, sensors]
+pip_cameras: [head_camera, body_camera1, body_camera2]
+physics_hz: 200

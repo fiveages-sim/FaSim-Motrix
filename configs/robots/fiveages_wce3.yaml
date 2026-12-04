@@ -1,0 +1,30 @@
+key: fiveages_wce3
+label: FiveAges WCE3
+robot_usd: robots/humanoid/FiveAges/Gen3/WCE3/FiveAges_WCE3.usda
+robot_prim_name: FiveAges_WCE3
+variant_defaults:
+  Physics: physx
+  visual: orange
+  Torso: default
+  Chassis: CE_Chassis
+  Arm_Left: AR5_CCS_V2
+  Arm_Right: AR5_CCS_V2
+  ROS: none
+  Robot: none
+  Sensor: none
+variant_cli: [Physics, visual, Torso, Chassis, Arm_Left, Arm_Right, ROS, Robot, Sensor]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  visual: [orange, blue, red]
+  Torso: [default, None]
+  Chassis: [CE_Chassis, None]
+  Arm_Left: [AR5_CCS_V2, None]
+  Arm_Right: [AR5_CCS_V2, None]
+  ROS: [none, enable, fiveages]
+  Robot: [none, robot]
+  Sensor: [none, sensors]
+pip_cameras: [head_camera, head_camera_front, head_camera_l, head_camera_r]
+physics_hz: 200
+prepare:
+  joint_axes:
+    body_joint4: Z

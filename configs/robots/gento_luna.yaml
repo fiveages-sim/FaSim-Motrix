@@ -1,0 +1,30 @@
+key: gento_luna
+label: Gento Luna
+robot_usd: robots/humanoid/Gento/Luna/Luna.usda
+env_dir: robots/humanoid/Gento/Luna/env
+robot_prim_name: Luna
+default_env: fiveages
+variant_defaults:
+  Physics: physx
+  Chassis: LinkhouS2_V2
+  Visual: white
+  Arm_Left: None
+  Arm_Right: None
+  ROS: none
+  Robot: none
+  Sensor: none
+variant_env_overrides:
+  ROS: none
+  Arm_Left: None
+  Arm_Right: None
+variant_cli: [Physics, Chassis, Visual, Arm_Left, Arm_Right, ROS, Robot, Sensor]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  Chassis: [LinkhouS2_V2, None]
+  Visual: [white, gento_skye]
+  Arm_Left: [M6S_Lite, None]
+  Arm_Right: [M6S_Lite, None]
+  ROS: [none, enable, fiveages]
+  Robot: [none, robot]
+  Sensor: [none, sensors]
+physics_hz: 200
