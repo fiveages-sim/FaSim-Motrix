@@ -8,15 +8,13 @@ variant_defaults:
   Physics: physx
   Chassis: LinkhouS2_V2
   Visual: white
-  Arm_Left: None
-  Arm_Right: None
+  Arm_Left: M6S_Lite
+  Arm_Right: M6S_Lite
   ROS: none
   Robot: none
   Sensor: none
 variant_env_overrides:
   ROS: none
-  Arm_Left: None
-  Arm_Right: None
 variant_cli: [Physics, Chassis, Visual, Arm_Left, Arm_Right, ROS, Robot, Sensor]
 variant_choices:
   Physics: [physx, physics, mujoco, none]

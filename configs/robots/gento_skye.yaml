@@ -7,15 +7,15 @@ default_env: fiveages
 variant_defaults:
   Physics: physx
   Chassis: LinkhouS2_V2
-  Arm_Left: None
-  Arm_Right: None
+  Arm_Left: M6_CCS
+  Arm_Right: M6_CCS
   ROS: none
   Robot: none
   Sensor: orbecc_335lg
 variant_env_overrides:
   ROS: none
-  Arm_Left: None
-  Arm_Right: None
+  Arm_Left: M6_CCS
+  Arm_Right: M6_CCS
   Sensor: orbecc_335lg
 variant_cli: [Physics, Chassis, Arm_Left, Arm_Right, ROS, Robot, Sensor]
 variant_choices:
