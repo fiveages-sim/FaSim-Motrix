@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fasim_motrix.chassis import ChassisConfig, chassis_config_from_dict
-from fasim_motrix.spec import PrepareOptions, RobotSpec
+from fasim_motrix.spec import RobotSpec
 
 
 @dataclass
@@ -50,7 +50,6 @@ class RobotProfile:
     # Default PiP camera order for this robot.
     pip_cameras: list[str] = field(default_factory=list)
     physics_hz: float | None = None
-    joint_axes: dict[str, str] = field(default_factory=dict)
     mimic_gearing_sign: float | None = None
     mimic_spring_stiffness: float | None = None
     mimic_spring_damping: float | None = None
@@ -71,7 +70,6 @@ class RobotProfile:
             variant_defaults=dict(self.variant_defaults),
             variant_env_overrides=dict(self.variant_env_overrides),
             physics_hz=self.physics_hz,
-            prepare=PrepareOptions(joint_axes=dict(self.joint_axes)),
             wheel_velocity_joints=(
                 tuple(self.chassis.wheel_joint_suffixes)
                 if self.chassis.differential
@@ -145,14 +143,6 @@ def profile_from_dict(data: dict[str, Any], *, source_path: Path | None = None) 
         },
         pip_cameras=[str(v) for v in (data.get("pip_cameras") or [])],
         physics_hz=(float(data["physics_hz"]) if data.get("physics_hz") is not None else None),
-        joint_axes={
-            str(k): str(v)
-            for k, v in (
-                (data.get("prepare") or {}).get("joint_axes")
-                or data.get("joint_axes")
-                or {}
-            ).items()
-        },
         mimic_gearing_sign=_opt_float(data, "mimic", "gearing_sign"),
         mimic_spring_stiffness=_opt_float(data, "mimic", "spring_stiffness"),
         mimic_spring_damping=_opt_float(data, "mimic", "spring_damping"),

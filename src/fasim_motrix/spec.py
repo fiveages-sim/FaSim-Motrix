@@ -23,8 +23,6 @@ class PrepareOptions:
     # camera into a large FaSim scene clips the robot the same way wrist cams do.
     disable_near_clip: bool = True
     fix_isaac_grid: bool = True
-    # Authored empty ``physics:axis`` values (e.g. FiveAges WCE3 body_joint4).
-    joint_axes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

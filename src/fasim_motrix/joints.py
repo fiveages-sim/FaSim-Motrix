@@ -215,25 +215,3 @@ def apply_mimic_equalities(
         ]
     return len(mimic_names)
 
-
-def apply_joint_axis_overrides(stage, axes: dict[str, str]) -> int:
-    """Author ``physics:axis`` for named joints with an empty/missing axis."""
-    from pxr import UsdPhysics
-
-    if not axes:
-        return 0
-    changed = 0
-    for prim in stage.Traverse():
-        if not (
-            prim.IsA(UsdPhysics.RevoluteJoint)
-            or prim.IsA(UsdPhysics.PrismaticJoint)
-        ):
-            continue
-        axis = axes.get(prim.GetName())
-        if not axis:
-            continue
-        attr = prim.GetAttribute("physics:axis")
-        if attr and attr.Get() != axis:
-            attr.Set(axis)
-            changed += 1
-    return changed

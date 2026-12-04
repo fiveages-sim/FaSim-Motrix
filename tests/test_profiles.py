@@ -119,9 +119,3 @@ def test_wheeled_humanoids_use_differential_drive():
         spec = profiles[key].to_spec(Path("."))
         assert tuple(spec.wheel_velocity_joints) == wheels, key
 
-
-def test_prepare_joint_axis_overrides_are_wired():
-    wce3 = _profiles()["fiveages_wce3"]
-    assert wce3.joint_axes == {"body_joint4": "Z"}
-    spec = wce3.to_spec(Path("."))
-    assert spec.prepare.joint_axes == {"body_joint4": "Z"}

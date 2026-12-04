@@ -25,6 +25,3 @@ variant_choices:
   Sensor: [none, sensors]
 pip_cameras: [head_camera, head_camera_front, head_camera_l, head_camera_r]
 physics_hz: 200
-prepare:
-  joint_axes:
-    body_joint4: Z
