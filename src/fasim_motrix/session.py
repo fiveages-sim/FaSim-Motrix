@@ -1,0 +1,712 @@
+"""Shared load + simulate session used by CLI and thin examples."""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import motrixsim as mx
+import numpy as np
+
+from fasim_motrix.camera import apply_isaac_camera
+from fasim_motrix.chassis import ChassisBridge
+from fasim_motrix.paths import default_fasim_root, discover_envs
+from fasim_motrix.pipeline import load_prepared
+from fasim_motrix.pose import wrap_revolute_dof_pos
+from fasim_motrix.profile import RobotProfile
+from fasim_motrix.ros2 import (
+    apply_commands_from_buffers,
+    resolve_ros2_setup,
+    setup_ros2_control,
+    sync_state_to_buffers,
+)
+
+_UNSET_FSM = object()
+
+# Wall-clock startup baseline (module import) used by the [startup Ns] lines.
+_STARTUP_T0 = time.perf_counter()
+
+
+def _startup_elapsed() -> float:
+    return time.perf_counter() - _STARTUP_T0
+
+
+def _startup_log(message: str) -> None:
+    print(f"[startup {_startup_elapsed():5.1f}s] {message}")
+
+
+def _variant_cli_to_dict(profile: RobotProfile, args: Any) -> dict[str, str | None]:
+    """Map argparse attrs (physics, ee, …) onto FaSim variantSet names."""
+    out: dict[str, str | None] = {}
+    for name in profile.variant_cli or list(profile.variant_defaults):
+        attr = name.lower()
+        out[name] = getattr(args, attr, None)
+    ee = getattr(args, "ee", None)
+    if ee:
+        for name in profile.ee_variant_sets.values():
+            if out.get(name) is None:
+                out[name] = str(ee)
+    return out
+
+
+def resolve_usd_path(profile: RobotProfile, args: Any) -> tuple[Path, bool]:
+    """Return (usd_path, env_mode)."""
+    spec = profile.to_spec(Path(getattr(args, "fasim_root", None) or default_fasim_root()))
+    envs = discover_envs(spec.env_dir) if spec.env_dir else {}
+    args._envs = envs
+
+    robot_only = bool(getattr(args, "robot_only", False))
+    if robot_only:
+        usd_path = (getattr(args, "usd", None) or spec.robot_usd).expanduser().resolve()
+        return usd_path, False
+
+    env_name = getattr(args, "env", None)
+    if env_name:
+        if env_name not in envs:
+            raise SystemExit(f"unknown env {env_name!r}; known: {', '.join(sorted(envs)) or '(none)'}")
+        return envs[env_name].resolve(), True
+
+    if profile.default_env and profile.default_env in envs and not getattr(args, "usd", None):
+        return envs[profile.default_env].resolve(), True
+
+    usd_path = (getattr(args, "usd", None) or spec.robot_usd).expanduser().resolve()
+    return usd_path, False
+
+
+# Default PiP order: left hand → head → right hand.
+_PIP_CAMERA_PREFERRED = (
+    "left_hand_camera",
+    "head_camera_left",
+    "right_hand_camera",
+    "head_camera_right",
+    "head_camera",
+    "left_camera",
+    "right_camera",
+    "dex1_left_camera",
+    "dex1_right_camera",
+    "chassis_left_camera",
+    "chassis_right_camera",
+)
+
+# Slot labels follow the default camera roles (not screen position).
+_PIP_SLOT_LABELS = ("Left", "Head", "Right")
+_PIP_MAX = 3
+_PIP_LAYOUTS = ("vertical", "horizontal")
+
+
+def list_scene_camera_names(model) -> list[str]:
+    """Return imported scene camera names (excludes the free system camera)."""
+    mgr = getattr(model, "cameras", None)
+    if mgr is None:
+        return []
+    names: list[str] = []
+    for cam in list(getattr(mgr, "cameras", None) or mgr.tolist()):
+        name = getattr(cam, "name", None)
+        if name:
+            names.append(str(name))
+    return names
+
+
+def resolve_pip_camera_names(
+    available: list[str],
+    requested: list[str] | None = None,
+    *,
+    preferred: list[str] | tuple[str, ...] = (),
+    max_pips: int = _PIP_MAX,
+) -> list[str]:
+    """Pick up to ``max_pips`` camera names for PiP overlays."""
+    if not available or max_pips <= 0:
+        return []
+    names: list[str] = []
+    for name in requested or []:
+        if name in available and name not in names:
+            names.append(name)
+        elif name not in available:
+            print(f"camera pip: unknown {name!r}; known: {', '.join(available)}")
+    for name in list(preferred) + list(_PIP_CAMERA_PREFERRED):
+        if len(names) >= max_pips:
+            break
+        if name in available and name not in names:
+            names.append(name)
+    for name in available:
+        if len(names) >= max_pips:
+            break
+        if name not in names:
+            names.append(name)
+    return names[:max_pips]
+
+
+def _pip_slot_layout(index: int, count: int, layout: str):
+    """Pixel Layout for PiP slot ``index`` (0-based) in vertical or horizontal stack."""
+    from motrixsim.render import Layout
+
+    n = max(int(count), 1)
+    if layout == "horizontal":
+        width = 280 if n >= 3 else 320
+        height = 180 if n >= 3 else 220
+        stride = width + 10
+        # Left → right along the bottom edge.
+        left = 10 + index * stride
+        return Layout(left=left, bottom=10, width=width, height=height)
+
+    # vertical (default): top → bottom, anchored to the lower-right.
+    height = 200 if n >= 3 else 240
+    width = 320
+    stride = height + 10
+    # i=0 is topmost (largest bottom offset); i=n-1 sits at bottom=10.
+    bottom = 10 + (n - 1 - index) * stride
+    return Layout(right=10, bottom=bottom, width=width, height=height)
+
+
+class PipCameraPanel:
+    """PiP overlays + side-panel Selects for camera source and stack orientation."""
+
+    def __init__(
+        self,
+        render,
+        model,
+        *,
+        initial_names: list[str],
+        available: list[str],
+        select_states: list[Any] | None = None,
+        layout: str = "vertical",
+        layout_select: Any | None = None,
+    ) -> None:
+        self._mgr = model.cameras
+        self._available = list(available)
+        self._selects = list(select_states or [])
+        self._current = list(initial_names)
+        self._layout = layout if layout in _PIP_LAYOUTS else "vertical"
+        self._layout_select = layout_select
+        self._viewports: list[Any] = []
+        n = len(initial_names)
+        for i, name in enumerate(initial_names):
+            vp = render.widgets.create_camera_viewport(
+                self._mgr[name],
+                layout=_pip_slot_layout(i, n, self._layout),
+                target_camera=self._mgr.system_camera,
+            )
+            self._viewports.append(vp)
+            label = _PIP_SLOT_LABELS[i] if i < len(_PIP_SLOT_LABELS) else f"slot{i}"
+            print(f"camera viewport[{label}/{self._layout}]: {name}")
+
+    def _apply_layout(self, layout: str) -> None:
+        layout = layout if layout in _PIP_LAYOUTS else "vertical"
+        if layout == self._layout:
+            return
+        self._layout = layout
+        n = len(self._viewports)
+        for i, vp in enumerate(self._viewports):
+            try:
+                vp.update(layout=_pip_slot_layout(i, n, layout))
+            except Exception as exc:
+                print(f"camera viewport[{i}] layout -> {layout}: {exc}")
+        print(f"camera pip layout: {layout}")
+
+    def poll(self) -> None:
+        """Apply Select changes (call once per render sync)."""
+        if self._layout_select is not None:
+            want = getattr(self._layout_select, "value", None)
+            if want and want != self._layout:
+                self._apply_layout(str(want))
+
+        for i, sel in enumerate(self._selects):
+            if i >= len(self._viewports):
+                break
+            name = getattr(sel, "value", None)
+            if not name or name == self._current[i]:
+                continue
+            if name not in self._available:
+                continue
+            try:
+                self._viewports[i].update(camera=self._mgr[name])
+            except Exception as exc:
+                print(f"camera viewport[{i}] -> {name}: {exc}")
+                continue
+            self._current[i] = str(name)
+            print(f"camera viewport[{i}]: {name}")
+
+
+class SimStatsPanel:
+    """Side-panel sim Hz / RTF readout refreshed via ``ui.Frame`` rebuild."""
+
+    def __init__(self, render, frame, state: dict[str, str], *, interval_s: float = 0.25) -> None:
+        self._render = render
+        self._frame = frame
+        self._state = state
+        self._interval_s = float(interval_s)
+        self._t0 = time.perf_counter()
+        self._last_rebuild = self._t0
+        self._last_step = 0
+
+    def tick(self, step: int, sim_t: float) -> None:
+        now = time.perf_counter()
+        elapsed = now - self._last_rebuild
+        if elapsed < self._interval_s:
+            return
+        wall = now - self._t0
+        steps_delta = step - self._last_step
+        hz = steps_delta / elapsed if elapsed > 0 else 0.0
+        rtf = (sim_t / wall) if wall > 0 else 0.0
+        self._state["text"] = (
+            f"physics  {hz:6.1f} Hz\n"
+            f"RTF      {rtf:6.2f} x\n"
+            f"sim_t    {sim_t:7.2f} s\n"
+            f"wall     {wall:7.2f} s\n"
+            f"step     {step}"
+        )
+        try:
+            self._render.rebuild(self._frame)
+        except Exception as exc:
+            print(f"stats rebuild: {exc}")
+        self._last_rebuild = now
+        self._last_step = step
+
+
+def _build_render_blueprint(
+    available: list[str],
+    initial: list[str],
+    *,
+    include_ros2_control: bool = False,
+    pip_layout: str = "vertical",
+):
+    """Simulation viewport + side tabs; Cameras/Stats docked at lower-right."""
+    from motrixsim import ui
+
+    select_states: list[Any] = []
+    layout_select = None
+    tabs: list[Any] = []
+    cam_panel: Any = None
+    ros2_handles: dict[str, Any] | None = None
+    ros2_frames: dict[str, Any] | None = None
+    ros2_ui_state: dict[str, Any] | None = None
+
+    if include_ros2_control:
+        from fasim_motrix.ui_ros2_panels import build_ros2_control_tab
+
+        control_tab, ros2_handles, ros2_frames, ros2_ui_state = build_ros2_control_tab()
+        tabs.append(control_tab)
+
+    if available and initial:
+        layout_default = pip_layout if pip_layout in _PIP_LAYOUTS else "vertical"
+        with ui.View(title="Cameras") as cam_panel:
+            with ui.Column():
+                ui.Text("PiP camera sources (up to 3)")
+                layout_select = ui.Select(
+                    "Layout",
+                    options=list(_PIP_LAYOUTS),
+                    value=layout_default,
+                )
+                for i, label in enumerate(_PIP_SLOT_LABELS):
+                    if i >= len(initial):
+                        break
+                    default = initial[i] if initial[i] in available else available[0]
+                    select_states.append(
+                        ui.Select(label, options=list(available), value=default)
+                    )
+                ui.Text("Available: " + ", ".join(available))
+
+    tabs.extend([ui.Options(), ui.Log()])
+
+    stats_state = {"text": "physics  — Hz\nRTF      — x"}
+
+    def _build_stats() -> None:
+        with ui.Column():
+            ui.Text("Simulation pace")
+            for line in stats_state["text"].splitlines():
+                ui.Text(line)
+
+    with ui.View(title="Stats") as stats_panel:
+        stats_frame = ui.Frame(build_fn=_build_stats)
+
+    # Camera sources and Stats share the lower-right dock (Cameras tab first).
+    bottom = (
+        ui.Tabs([cam_panel, stats_panel])
+        if cam_panel is not None
+        else stats_panel
+    )
+    viewport = ui.Viewport(camera=ui.CameraRef.system(), title="Simulation")
+    right = ui.Vertical([ui.Tabs(tabs), bottom], shares=[3, 1])
+    blueprint = ui.Horizontal([viewport, right], shares=[4, 1])
+    return (
+        blueprint,
+        select_states,
+        layout_select,
+        stats_frame,
+        stats_state,
+        ros2_handles,
+        ros2_frames,
+        ros2_ui_state,
+    )
+
+
+def set_gripper_ctrl(model, data, grip: float, *, actuator_suffix: str = "gripper_joint_actuator") -> None:
+    candidates = [n for n in model.actuator_names if n.endswith(actuator_suffix)]
+    if not candidates:
+        print(f"no *{actuator_suffix} actuator found; ignoring --grip")
+        return
+    name = candidates[0]
+    model.get_actuator(name).set_ctrl(data, float(grip))
+    print(f"gripper ctrl -> {grip}  ({name})")
+
+
+def run_session(profile: RobotProfile, args: Any) -> None:
+    """Load profile, optionally host ros2_control, and step / render."""
+    fasim_root = Path(getattr(args, "fasim_root", None) or default_fasim_root())
+    spec = profile.to_spec(fasim_root)
+    usd_path, env_mode = resolve_usd_path(profile, args)
+
+    if not usd_path.is_file():
+        raise SystemExit(
+            f"USD not found: {usd_path}\n"
+            "Set FASIM_ISAAC_ROOT to your FaSim-Isaac checkout, or pass --usd/--env."
+        )
+
+    variants = _variant_cli_to_dict(profile, args)
+    # Robot-only Golf-style: ensure Robot variant is set when CLI omitted it.
+    if (
+        not env_mode
+        and "Robot" in (profile.variant_cli or profile.variant_defaults)
+        and variants.get("Robot") is None
+        and profile.variant_defaults.get("Robot")
+    ):
+        variants["Robot"] = profile.variant_defaults["Robot"]
+
+    convert_mimic = False if getattr(args, "no_mimic_equality", False) else None
+    if getattr(args, "direct", False) and not env_mode:
+        convert_mimic = False
+
+    _startup_log(
+        f"loading: {usd_path}  (robot={profile.key}, env_mode={env_mode}, "
+        f"env={getattr(args, 'env', None) or profile.default_env or '-'})"
+    )
+    timings: dict[str, float] = {}
+    t_load = time.perf_counter()
+    model, prepared_usd = load_prepared(
+        usd_path,
+        spec=spec,
+        variants=variants,
+        env_mode=env_mode,
+        direct=bool(getattr(args, "direct", False)),
+        convert_mimic=convert_mimic,
+        timings=timings,
+    )
+    load_dt = time.perf_counter() - t_load
+    _startup_log(
+        f"loaded: links={model.num_links} joints={model.num_joints} "
+        f"actuators={model.num_actuators} equalities={len(model.low.equality_joints)} "
+        f"physics={1.0 / float(model.options.timestep):.0f} Hz "
+        f"(dt={float(model.options.timestep):g})"
+    )
+
+    data = mx.SceneData(model)
+    n_wrap = wrap_revolute_dof_pos(model, data)
+    if n_wrap:
+        print(f"wrapped {n_wrap} revolute DoF(s) into (-π, π]")
+    if getattr(args, "grip", None) is not None and not getattr(args, "ros2_control", False):
+        set_gripper_ctrl(model, data, float(args.grip))
+
+    mcm = mapping = buffers = companions = None
+    ros2_task_frames: dict[str, str] = {}
+    ros2_joint_limits: dict[str, tuple[float, float]] = {}
+    ros2_dt = 0.0
+    if getattr(args, "ros2_control", False):
+        t_ros2 = time.perf_counter()
+        mcm, mapping, buffers, companions = setup_ros2_control(
+            args,
+            model,
+            data,
+            ros2_profile=profile.ros2,
+            frames_out=ros2_task_frames,
+            joint_limits_out=ros2_joint_limits,
+        )
+        ros2_dt = time.perf_counter() - t_ros2
+        if ros2_task_frames:
+            _startup_log(
+                "ros2 frames: "
+                f"ee={ros2_task_frames.get('eeFrame', '?')}/"
+                f"{ros2_task_frames.get('eeFrame1', '?')} "
+                f"body={ros2_task_frames.get('bodyFrame', '?')} "
+                f"head={ros2_task_frames.get('headFrame', '?')}"
+            )
+        _startup_log(f"ros2-control ready in {ros2_dt:.1f}s")
+
+    chassis = None
+    want_chassis = bool(getattr(args, "chassis_bridge", False)) or (
+        profile.chassis.enabled and bool(getattr(args, "ros2_control", False))
+    )
+    if getattr(args, "no_chassis_bridge", False):
+        want_chassis = False
+    if want_chassis:
+        setup_bash = resolve_ros2_setup(getattr(args, "ros2_setup", "") or "")
+        ns = getattr(args, "ros2_namespace", "") or profile.ros2.namespace or ""
+        chassis = ChassisBridge(
+            model,
+            data,
+            profile.chassis,
+            setup_bash=setup_bash,
+            namespace=ns,
+            usd_path=prepared_usd,
+        )
+        _startup_log("chassis bridge ready")
+
+    max_steps = None
+    dt = float(model.options.timestep)
+    seconds = float(getattr(args, "seconds", 0.0) or 0.0)
+    if seconds > 0:
+        max_steps = max(1, int(seconds / dt))
+
+    def _startup_summary(render_dt: float = 0.0) -> None:
+        print(
+            f"startup: ready in {_startup_elapsed():.1f}s "
+            f"(prepare {timings.get('prepare', 0.0):.1f}s"
+            f"{' cache-hit' if timings.get('cache_hit') else ''}, "
+            f"load {timings.get('load', 0.0):.1f}s, "
+            f"scene {timings.get('scene', 0.0):.1f}s, "
+            f"build {timings.get('build', 0.0):.1f}s, "
+            f"ros2 {ros2_dt:.1f}s, render {render_dt:.1f}s)"
+        )
+
+    def _control_step(sim_t: float) -> None:
+        # Publish /clock before chassis TF so use_sim_time consumers see a current stamp.
+        if mcm is not None:
+            sync_state_to_buffers(mapping, buffers, data)
+            mcm.tick(sim_t)
+            apply_commands_from_buffers(mapping, buffers, data)
+        if chassis is not None:
+            chassis.apply_and_publish(sim_t)
+
+    ros2_panel = None
+    gizmo_panel = None
+    try:
+        if getattr(args, "headless", False):
+            _startup_summary()
+            step = 0
+            sim_t = dt
+            while max_steps is None or step < max_steps:
+                _control_step(sim_t)
+                model.step(data)
+                sim_t += dt
+                step += 1
+            if getattr(args, "grip", None) is not None or getattr(args, "ros2_control", False):
+                q = np.asarray(data.dof_pos).reshape(-1)
+                print("dof_pos (first 14):", q[:14])
+            print(f"headless done: {step} steps")
+            return
+
+        pip_panel = None
+        stats_panel = None
+        available_cams = list_scene_camera_names(model)
+        use_pip = (not getattr(args, "no_pip", False)) and bool(available_cams)
+        initial_pips = (
+            resolve_pip_camera_names(
+                available_cams,
+                getattr(args, "pip_cam", None),
+                preferred=list(profile.pip_cameras),
+            )
+            if use_pip
+            else []
+        )
+        want_ros2_ui = bool(getattr(args, "ros2_control", False)) and not bool(
+            getattr(args, "no_ros2_ui", False)
+        )
+        pip_layout = str(getattr(args, "pip_layout", None) or "vertical")
+        if pip_layout not in _PIP_LAYOUTS:
+            print(f"camera pip: unknown layout {pip_layout!r}; using vertical")
+            pip_layout = "vertical"
+        (
+            blueprint,
+            select_states,
+            layout_select,
+            stats_frame,
+            stats_state,
+            ros2_handles,
+            ros2_frames,
+            ros2_ui_state,
+        ) = _build_render_blueprint(
+            available_cams if use_pip else [],
+            initial_pips,
+            include_ros2_control=want_ros2_ui,
+            pip_layout=pip_layout,
+        )
+
+        try:
+            t_render0 = time.perf_counter()
+            with mx.render.RenderApp("warn", blueprint=blueprint) as render:
+                render_settings = mx.render.RenderSettings.quality()
+                render.launch(model, render_settings=render_settings)
+                if apply_isaac_camera(render, usd_path):
+                    print(f"system camera <- Isaac Perspective ({usd_path.name})")
+                else:
+                    print(f"no Isaac Perspective cameraSettings in {usd_path.name}")
+                if use_pip and initial_pips:
+                    pip_panel = PipCameraPanel(
+                        render,
+                        model,
+                        initial_names=initial_pips,
+                        available=available_cams,
+                        select_states=select_states,
+                        layout=pip_layout,
+                        layout_select=layout_select,
+                    )
+                stats_panel = SimStatsPanel(render, stats_frame, stats_state)
+                if want_ros2_ui and ros2_handles is not None:
+                    from fasim_motrix.ui_ros2_panels import Ros2ControlPanelAttach
+
+                    ns = (
+                        getattr(args, "ros2_namespace", "")
+                        or profile.ros2.namespace
+                        or ""
+                    )
+                    setup_bash = resolve_ros2_setup(
+                        getattr(args, "ros2_setup", "") or ""
+                    )
+                    # Discovery blocks for seconds; do it off the render thread.
+                    ros2_panel = Ros2ControlPanelAttach(
+                        namespace=ns,
+                        setup_bash=setup_bash,
+                        handles=ros2_handles,
+                        render=render,
+                        frames=ros2_frames or {},
+                        ui_state=ros2_ui_state or {},
+                        chassis_enabled=chassis is not None,
+                        mobile_base=bool(profile.chassis.enabled),
+                        world_frame=getattr(
+                            profile.chassis, "world_frame", "world"
+                        ),
+                        base_frame=getattr(
+                            profile.chassis, "base_frame", "base_footprint"
+                        ),
+                        left_ee_frame=ros2_task_frames.get("eeFrame", ""),
+                        right_ee_frame=ros2_task_frames.get("eeFrame1", ""),
+                        joint_limits=ros2_joint_limits,
+                    )
+                if want_ros2_ui and ros2_ui_state is not None:
+                    from fasim_motrix.ui_gizmos import WbcGizmoOverlay
+
+                    gizmo_panel = WbcGizmoOverlay(render, model, ros2_ui_state)
+                    if gizmo_panel.available:
+                        _startup_log(
+                            "OCS2 gizmos: " + ", ".join(gizmo_panel.parts)
+                        )
+                    missing = {
+                        "left_arm",
+                        "right_arm",
+                        "body",
+                        "head",
+                    } - set(gizmo_panel.parts)
+                    if missing:
+                        print(
+                            "gizmos: no link for " + ", ".join(sorted(missing))
+                        )
+                render_startup_dt = time.perf_counter() - t_render0
+                _startup_log(f"render ready in {render_startup_dt:.1f}s")
+                _startup_summary(render_startup_dt)
+                # Decouple physics from render like Isaac: many phys steps per
+                # display frame so wall physics Hz can track authored dt (e.g. 200).
+                render_fps = 60.0
+                render_dt = 1.0 / render_fps
+                # FASIM_MOTRIX_PERF_LOG=1 prints frame-gap breakdowns + FSM
+                # changes, to tell UI stalls from control / render stalls.
+                perf_log = os.environ.get("FASIM_MOTRIX_PERF_LOG", "").strip().lower() not in (
+                    "",
+                    "0",
+                    "false",
+                    "off",
+                )
+                perf_slow_s = float(
+                    os.environ.get("FASIM_MOTRIX_PERF_SLOW_MS", "50")
+                ) / 1000.0
+                last_frame_start = time.monotonic()
+                last_perf_fsm: Any = _UNSET_FSM
+                last_slow_log = 0.0
+                phys_remain = dt
+                phys_t0 = time.monotonic()
+                step = 0
+                sim_t = 0.0
+                while not render.is_closed and (max_steps is None or step < max_steps):
+                    render_t0 = time.monotonic()
+                    frame_gap = render_t0 - last_frame_start
+                    last_frame_start = render_t0
+                    phys_remain += min(render_t0 - phys_t0, render_dt)
+                    phys_t0 = render_t0
+                    ctrl_t0 = time.perf_counter()
+                    frame_steps = 0
+                    while phys_remain >= dt and (
+                        max_steps is None or step < max_steps
+                    ):
+                        sim_t += dt
+                        step += 1
+                        frame_steps += 1
+                        _control_step(sim_t)
+                        model.step(data)
+                        phys_remain -= dt
+                    ctrl_dt = time.perf_counter() - ctrl_t0
+                    poll_dt = 0.0
+                    if ros2_panel is not None:
+                        poll_t0 = time.perf_counter()
+                        ros2_panel.poll()
+                        poll_dt = time.perf_counter() - poll_t0
+                    if gizmo_panel is not None:
+                        gizmo_panel.poll(data)
+                    sync_t0 = time.perf_counter()
+                    render.sync(data)
+                    sync_dt = time.perf_counter() - sync_t0
+                    if pip_panel is not None:
+                        pip_panel.poll()
+                    if stats_panel is not None:
+                        stats_panel.tick(step, sim_t)
+                    if perf_log:
+                        fsm = (ros2_ui_state or {}).get("fsm")
+                        if fsm != last_perf_fsm:
+                            prev = (
+                                "—"
+                                if last_perf_fsm is _UNSET_FSM
+                                else last_perf_fsm
+                            )
+                            print(
+                                f"perf: fsm {prev} -> {fsm} "
+                                f"(ctrl={ctrl_dt * 1e3:.1f}ms "
+                                f"poll={poll_dt * 1e3:.1f}ms "
+                                f"sync={sync_dt * 1e3:.1f}ms)"
+                            )
+                            last_perf_fsm = fsm
+                        # Rate-limit so a slow machine does not flood the log.
+                        if (
+                            frame_gap > perf_slow_s
+                            and render_t0 - last_slow_log >= 0.5
+                        ):
+                            last_slow_log = render_t0
+                            print(
+                                f"perf: frame gap={frame_gap * 1e3:.0f}ms "
+                                f"steps={frame_steps} "
+                                f"ctrl={ctrl_dt * 1e3:.1f}ms "
+                                f"poll={poll_dt * 1e3:.1f}ms "
+                                f"sync={sync_dt * 1e3:.1f}ms "
+                                f"fsm={fsm}"
+                            )
+                    sleep_t = render_dt - (time.monotonic() - render_t0)
+                    if sleep_t > 0:
+                        time.sleep(sleep_t)
+        except (KeyboardInterrupt, mx.render.RenderClosedError):
+            pass
+    finally:
+        if ros2_panel is not None:
+            try:
+                ros2_panel.close()
+            except Exception as exc:
+                print(f"ros2-ui: stop failed: {exc}")
+        if chassis is not None:
+            try:
+                chassis.close()
+            except Exception as exc:
+                print(f"chassis: stop failed: {exc}")
+        if companions is not None:
+            try:
+                companions.stop_all()
+            except Exception as exc:
+                print(f"ros2-control: companions stop failed: {exc}")
+        if mcm is not None:
+            mcm.teardown()

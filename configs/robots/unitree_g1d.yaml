@@ -1,0 +1,72 @@
+key: unitree_g1d
+label: Unitree G1-D
+robot_usd: robots/humanoid/Unitree/G1D/G1D.usda
+env_dir: robots/humanoid/Unitree/G1D/env
+robot_prim_name: G1D
+default_env: fiveages
+variant_defaults:
+  Physics: physx
+  ROS: none
+  Camera: none
+  Sensor: sensors
+  Chassis: chassis
+  Lift: lift
+  BodyHead: bodyhead
+  Arms: arms
+  EE_Left: dex1
+  EE_Right: dex1
+  Robot: none
+variant_env_overrides:
+  Physics: physx
+  ROS: none
+  Sensor: sensors
+  EE_Left: dex1
+  EE_Right: dex1
+  Robot: none
+variant_cli: [Physics, ROS, Camera, Sensor, Chassis, Lift, BodyHead, Arms, EE_Left, EE_Right, Robot]
+variant_choices:
+  Physics: [physx, physics, mujoco, none]
+  Chassis: [chassis, None]
+  Lift: [lift, None]
+  BodyHead: [bodyhead, None]
+  Arms: [arms, None]
+  EE_Left: [dex1, dex3, revo2, rubber_hand, none]
+  EE_Right: [dex1, dex3, revo2, rubber_hand, none]
+  Robot: [none, robot]
+ee_variant_sets: {left: EE_Left, right: EE_Right}
+pip_cameras: [head_camera, dex1_left_camera, dex1_right_camera]
+physics_hz: 200
+mimic:
+  gearing_sign: 1.0
+ros2:
+  robot: unitree_g1d
+  mode: full_body
+  namespace: ""
+  type: dex1
+  left_type: dex1
+  right_type: dex1
+  enable_gripper: true
+  gripper_joint: left_gripper_joint
+chassis:
+  enabled: true
+  differential: true
+  virtual_omni: false
+  base_link_suffix: "G1D/base_link"
+  world_frame: world
+  odom_frame: odom
+  base_frame: base_footprint
+  footprint_offset_xyz: [0.0, 0.0, 0.0]
+  cmd_vel_topic: cmd_vel
+  odom_topic: odom
+  wheel_joint_suffixes: [Left_Wheel_Joint, Right_Wheel_Joint]
+  wheel_separation: 0.4062
+  wheel_radius: 0.0849
+  wheel_cmd_sign: 1.0
+  wheel_side_signs: [1.0, 1.0]
+  wheel_velocity_gain: 50.0
+  max_linear_speed: 0.5
+  max_angular_speed: 0.5
+  max_wheel_speed: 25.0
+  linear_accel: 1.2
+  angular_accel: 2.0
+  cmd_tau: 0.12

@@ -1,0 +1,161 @@
+"""Robot YAML profile → RobotSpec / Ros2Profile."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fasim_motrix.chassis import ChassisConfig, chassis_config_from_dict
+from fasim_motrix.spec import RobotSpec
+
+
+@dataclass
+class Ros2Profile:
+    """Per-robot fields for in-process ``motrix_emit_control`` / CM setup."""
+
+    robot: str = ""
+    mode: str = "demo"
+    namespace: str = ""
+    # Fixed EE / type string (Golf). Empty → resolve via type_from / CLI / infer.
+    type: str = ""
+    left_type: str = ""
+    right_type: str = ""
+    # "ee" = use CLI --ee / ros2_type / model infer; "" = use ``type`` only.
+    type_from: str = ""
+    # true | false | "auto"
+    enable_gripper: bool | str = "auto"
+    default_joints: list[str] = field(default_factory=list)
+    gripper_joint: str = "gripper_joint"
+
+
+@dataclass
+class RobotProfile:
+    """Registered robot entry loaded from ``configs/robots/*.yaml``."""
+
+    key: str
+    label: str = ""
+    robot_usd: str = ""
+    env_dir: str = ""
+    robot_prim_name: str = "Robot"
+    default_env: str | None = None
+    variant_defaults: dict[str, str] = field(default_factory=dict)
+    variant_env_overrides: dict[str, str] = field(default_factory=dict)
+    variant_cli: list[str] = field(default_factory=list)
+    # Per-variant argparse choices, e.g. {EE_Left: [dex1, dex3, none]}.
+    variant_choices: dict[str, list[str]] = field(default_factory=dict)
+    ee_choices: list[str] = field(default_factory=list)
+    # Dual-EE robots: {"left": "EE_Left", "right": "EE_Right"} enables --ee alias.
+    ee_variant_sets: dict[str, str] = field(default_factory=dict)
+    # Default PiP camera order for this robot.
+    pip_cameras: list[str] = field(default_factory=list)
+    physics_hz: float | None = None
+    mimic_gearing_sign: float | None = None
+    mimic_spring_stiffness: float | None = None
+    mimic_spring_damping: float | None = None
+    ros2: Ros2Profile = field(default_factory=Ros2Profile)
+    chassis: ChassisConfig = field(default_factory=ChassisConfig)
+    source_path: Path | None = None
+
+    def to_spec(self, fasim_root: Path) -> RobotSpec:
+        root = fasim_root.resolve()
+        robot_usd = (root / self.robot_usd).resolve() if self.robot_usd else None
+        env_dir = (root / self.env_dir).resolve() if self.env_dir else None
+        return RobotSpec(
+            name=self.key,
+            fasim_root=root,
+            robot_usd=robot_usd,
+            env_dir=env_dir,
+            robot_prim_name=self.robot_prim_name,
+            variant_defaults=dict(self.variant_defaults),
+            variant_env_overrides=dict(self.variant_env_overrides),
+            physics_hz=self.physics_hz,
+            wheel_velocity_joints=(
+                tuple(self.chassis.wheel_joint_suffixes)
+                if self.chassis.differential
+                else ()
+            ),
+            wheel_velocity_gain=float(self.chassis.wheel_velocity_gain),
+            **({
+                "mimic_gearing_sign": self.mimic_gearing_sign,
+            } if self.mimic_gearing_sign is not None else {}),
+            **({
+                "mimic_spring_stiffness": self.mimic_spring_stiffness,
+            } if self.mimic_spring_stiffness is not None else {}),
+            **({
+                "mimic_spring_damping": self.mimic_spring_damping,
+            } if self.mimic_spring_damping is not None else {}),
+        )
+
+
+def _parse_ros2(raw: dict[str, Any] | None) -> Ros2Profile:
+    raw = raw or {}
+    enable = raw.get("enable_gripper", "auto")
+    if isinstance(enable, str) and enable.lower() in ("true", "false"):
+        enable = enable.lower() == "true"
+    return Ros2Profile(
+        robot=str(raw.get("robot") or ""),
+        mode=str(raw.get("mode") or "demo"),
+        namespace=str(raw.get("namespace") or ""),
+        type=str(raw.get("type") or ""),
+        left_type=str(raw.get("left_type") or ""),
+        right_type=str(raw.get("right_type") or ""),
+        type_from=str(raw.get("type_from") or ""),
+        enable_gripper=enable,
+        default_joints=[str(j) for j in (raw.get("default_joints") or [])],
+        gripper_joint=str(raw.get("gripper_joint") or "gripper_joint"),
+    )
+
+
+def _opt_float(data: dict[str, Any], section: str, key: str) -> float | None:
+    raw = data.get(section)
+    if not isinstance(raw, dict) or raw.get(key) is None:
+        return None
+    return float(raw[key])
+
+
+def profile_from_dict(data: dict[str, Any], *, source_path: Path | None = None) -> RobotProfile:
+    key = str(data.get("key") or "").strip()
+    if not key:
+        raise ValueError(f"robot profile missing key: {source_path or data!r}")
+    default_env = data.get("default_env", None)
+    if default_env is not None:
+        default_env = str(default_env)
+    return RobotProfile(
+        key=key,
+        label=str(data.get("label") or key),
+        robot_usd=str(data.get("robot_usd") or ""),
+        env_dir=str(data.get("env_dir") or ""),
+        robot_prim_name=str(data.get("robot_prim_name") or "Robot"),
+        default_env=default_env,
+        variant_defaults={str(k): str(v) for k, v in (data.get("variant_defaults") or {}).items()},
+        variant_env_overrides={
+            str(k): str(v) for k, v in (data.get("variant_env_overrides") or {}).items()
+        },
+        variant_cli=[str(v) for v in (data.get("variant_cli") or [])],
+        variant_choices={
+            str(k): [str(x) for x in (vals or [])]
+            for k, vals in (data.get("variant_choices") or {}).items()
+        },
+        ee_choices=[str(v) for v in (data.get("ee_choices") or [])],
+        ee_variant_sets={
+            str(k): str(v) for k, v in (data.get("ee_variant_sets") or {}).items()
+        },
+        pip_cameras=[str(v) for v in (data.get("pip_cameras") or [])],
+        physics_hz=(float(data["physics_hz"]) if data.get("physics_hz") is not None else None),
+        mimic_gearing_sign=_opt_float(data, "mimic", "gearing_sign"),
+        mimic_spring_stiffness=_opt_float(data, "mimic", "spring_stiffness"),
+        mimic_spring_damping=_opt_float(data, "mimic", "spring_damping"),
+        ros2=_parse_ros2(data.get("ros2")),
+        chassis=chassis_config_from_dict(data.get("chassis")),
+        source_path=source_path,
+    )
+
+
+def load_profile_file(path: Path) -> RobotProfile:
+    import yaml
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"robot profile must be a mapping: {path}")
+    return profile_from_dict(data, source_path=path)

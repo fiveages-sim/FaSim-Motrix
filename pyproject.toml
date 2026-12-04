@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fasim-motrix"
+version = "0.1.0"
+description = "FaSim-Isaac USD bridge for MotrixSim (prepare, materials, mimic, cloud assets)."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "FiveAges" }]
+dependencies = [
+    "motrixsim[usd]==1.0.0",
+    "numpy",
+    "requests",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+gpu = ["motrixsim[gpu]"]
+ros2 = []
+dev = ["pytest>=8"]
+
+[project.scripts]
+fasim-motrix = "fasim_motrix.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/fiveages/fasim-motrix"
+
+[tool.setuptools.packages.find]
+where = ["src"]

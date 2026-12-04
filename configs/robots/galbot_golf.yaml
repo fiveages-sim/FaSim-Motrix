@@ -1,0 +1,42 @@
+key: galbot_golf
+label: Galbot Golf
+robot_usd: robots/humanoid/Galbot/G1/Galbot_G1.usda
+env_dir: robots/humanoid/Galbot/G1/env/Golf
+robot_prim_name: Galbot_G1
+default_env: fiveages
+variant_defaults:
+  Physics: physx
+  Chassis: chassis
+  ROS: fiveages
+  Robot: galbot_golf
+  Sensor: sensors
+variant_cli: [Physics, Chassis, ROS, Robot, Sensor]
+ros2:
+  robot: galbot_golf
+  mode: full_body
+  namespace: ""
+  type: galbot_gripper
+  left_type: galbot_gripper
+  right_type: galbot_gripper
+  enable_gripper: true
+# Isaac Chassis/ROS=enable parity: TF/odom + HolonomicController-style mecanum IK.
+# Wheel geometry (β / radius / mounts / joint names) is read from prepared USD
+# isaacmecanumwheel:* + physics:localPos0/localRot0 (HolonomicRobotUsdSetup).
+chassis:
+  enabled: true
+  base_link_suffix: Chassis/base_link
+  world_frame: world
+  odom_frame: odom
+  base_frame: base_footprint
+  footprint_offset_z: -0.028166
+  cmd_vel_topic: cmd_vel
+  odom_topic: odom
+  mecanum: true
+  mecanum_from_usd: true
+  virtual_omni: false
+  max_linear_speed: 0.5
+  max_angular_speed: 0.5
+  max_wheel_speed: 25.0
+  linear_accel: 1.2
+  angular_accel: 2.0
+  cmd_tau: 0.12
