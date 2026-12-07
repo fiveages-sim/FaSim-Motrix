@@ -77,6 +77,84 @@ def mark_wheel_collisions_as_guide(stage) -> int:
     return fixed
 
 
+def suppress_fixed_joint_collisions(stage) -> int:
+    """Disable collision shapes on all but one body per fixed-joint component.
+
+    Motrix does not filter self-collisions between rigidly connected bodies like
+    PhysX articulation does.  Assets whose torso is split into several fixed
+    chunks with overlapping collision meshes (Gento body_link1/2/3) therefore
+    produce huge contact impulses on the first step.  Keep the heaviest body of
+    each fixed component collidable and deactivate the other bodies' collision
+    shapes; other (articulated) links are untouched.
+    """
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    parent: dict[str, str] = {}
+
+    def find(a: str) -> str:
+        while parent.setdefault(a, a) != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    mass: dict[str, float] = {}
+    bodies: set[str] = set()
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            continue
+        path = str(prim.GetPath())
+        bodies.add(path)
+        attr = prim.GetAttribute("physics:mass")
+        try:
+            mass[path] = float(attr.Get()) if attr and attr.Get() is not None else 0.0
+        except Exception:
+            mass[path] = 0.0
+
+    fixed = 0
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if prim.GetTypeName() != "PhysicsFixedJoint":
+            continue
+        joint = UsdPhysics.Joint(prim)
+        targets = list(joint.GetBody0Rel().GetTargets()) + list(joint.GetBody1Rel().GetTargets())
+        paths = [str(t) for t in targets if str(t) in bodies]
+        if len(paths) < 2:
+            continue
+        union(paths[0], paths[1])
+        fixed += 1
+
+    comps: dict[str, list[str]] = {}
+    for body in bodies:
+        comps.setdefault(find(body), []).append(body)
+    disabled = 0
+    for members in comps.values():
+        if len(members) < 2:
+            continue
+        rep = max(members, key=lambda b: mass.get(b, 0.0))
+        for body in members:
+            if body == rep:
+                continue
+            body_prim = stage.GetPrimAtPath(body)
+            if not body_prim:
+                continue
+            for prim in Usd.PrimRange(body_prim):
+                path = str(prim.GetPath())
+                if "/collisions/" not in path or not prim.IsA(UsdGeom.Gprim):
+                    continue
+                prim.SetActive(False)
+                disabled += 1
+    if disabled:
+        print(
+            f"collision: suppress fixed-joint internal collisions on "
+            f"{disabled} shapes ({fixed} fixed joints)"
+        )
+    return disabled
+
+
 def hide_wheel_collision_geoms(world, *, visual_group: int = 3) -> int:
     """Hide all ``/collisions`` geoms in the MSD world (visual group bucket)."""
     from fasim_motrix.joints import iter_links

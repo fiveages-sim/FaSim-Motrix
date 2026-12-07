@@ -23,6 +23,13 @@ class PrepareOptions:
     # camera into a large FaSim scene clips the robot the same way wrist cams do.
     disable_near_clip: bool = True
     fix_isaac_grid: bool = True
+    # Motrix-only contact pad for drive-wheel collision cylinders (meters).
+    wheel_collision_pad: float = 0.0
+    # Suppress collisions between rigidly (fixed-joint) connected bodies; keeps
+    # only the heaviest body in each fixed component collidable. Motrix does not
+    # filter articulation self-collisions like PhysX, so overlapping body chunks
+    # (e.g. Gento body_link1/2/3) otherwise blow up the first step.
+    suppress_fixed_collisions: bool = False
 
 
 @dataclass

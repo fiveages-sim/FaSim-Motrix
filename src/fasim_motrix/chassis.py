@@ -71,11 +71,16 @@ class ChassisConfig:
 
     enabled: bool = False
     base_link_suffix: str = "Chassis/base_link"
+    # Optional wheel-IK frame; Isaac DifferentialController targets base_link
+    # while ROS odometry publishes base_footprint.
+    drive_link_suffix: str = ""
     world_frame: str = "world"
     odom_frame: str = "odom"
     base_frame: str = "base_footprint"
     # base_link → base_footprint in the base frame (Isaac ROS_Odometry).
     footprint_offset_xyz: tuple[float, float, float] = (0.0, 0.0, -0.028166)
+    # base_link -> base_footprint fixed rotation (roll, pitch, yaw degrees).
+    footprint_offset_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0)
     cmd_vel_topic: str = "cmd_vel"
     odom_topic: str = "odom"
     # Drive: mecanum > differential > virtual_omni.
@@ -94,6 +99,9 @@ class ChassisConfig:
     # (USD only authors force drives; velocity servos are needed for turning).
     wheel_velocity_gain: float = 50.0
     wheel_side_signs: tuple[float, float] = (1.0, 1.0)
+    # Use joint axes/link positions in the selected base frame (AIDAL 90°).
+    differential_axis_aware: bool = False
+    caster_steer_frictionloss: float = 0.0
     max_linear_speed: float = 0.5
     max_angular_speed: float = 0.5
     max_wheel_speed: float = 25.0  # rad/s
@@ -162,6 +170,7 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         odom_frame=str(raw.get("odom_frame") or "odom"),
         base_frame=str(raw.get("base_frame") or "base_footprint"),
         footprint_offset_xyz=(float(offset[0]), float(offset[1]), float(offset[2])),
+        footprint_offset_rpy=_vec3("footprint_offset_rpy", (0.0, 0.0, 0.0)),
         cmd_vel_topic=str(raw.get("cmd_vel_topic") or "cmd_vel"),
         odom_topic=str(raw.get("odom_topic") or "odom"),
         mecanum=mecanum,
@@ -191,6 +200,10 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         wheel_side_signs=(
             float((raw.get("wheel_side_signs") or [1.0, 1.0])[0]),
             float((raw.get("wheel_side_signs") or [1.0, 1.0])[1]),
+        ),
+        differential_axis_aware=bool(raw.get("differential_axis_aware", False)),
+        caster_steer_frictionloss=float(
+            raw.get("caster_steer_frictionloss", 0.0)
         ),
         wheel_velocity_gain=float(raw.get("wheel_velocity_gain", 50.0)),
     )
@@ -379,6 +392,20 @@ def _slew(current: float, target: float, max_delta: float) -> float:
     return current + math.copysign(max_delta, err)
 
 
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = (float(x) for x in a)
+    bx, by, bz, bw = (float(x) for x in b)
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ],
+        dtype=np.float64,
+    )
+
+
 def _quat_rotate(q_xyzw: np.ndarray, v: np.ndarray) -> np.ndarray:
     x, y, z, w = [float(c) for c in q_xyzw]
     qv = np.array([x, y, z], dtype=np.float64)
@@ -392,14 +419,32 @@ def _yaw_from_quat_xyzw(q_xyzw: np.ndarray) -> float:
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
+def _quat_from_rpy_deg(rpy: tuple[float, float, float]) -> np.ndarray:
+    r, p, y = (math.radians(float(v)) for v in rpy)
+    cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
+    cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
+    cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
+    return np.array(
+        [
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+            cr * cp * cy + sr * sp * sy,
+        ],
+        dtype=np.float64,
+    )
+
+
 def footprint_pose_from_base(
     base_xyz: np.ndarray,
     base_quat_xyzw: np.ndarray,
     offset_xyz: tuple[float, float, float],
+    offset_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> tuple[np.ndarray, np.ndarray]:
     offset = np.asarray(offset_xyz, dtype=np.float64)
     pos = np.asarray(base_xyz, dtype=np.float64) + _quat_rotate(base_quat_xyzw, offset)
-    return pos, np.asarray(base_quat_xyzw, dtype=np.float64)
+    q = _quat_mul(base_quat_xyzw, _quat_from_rpy_deg(offset_rpy))
+    return pos, q
 
 
 def build_mecanum_jacobian(
@@ -551,6 +596,11 @@ class ChassisBridge:
         self.data = data
         self.namespace = (namespace or "").strip().strip("/")
         self.base_link = resolve_base_link(model, config.base_link_suffix)
+        self.drive_link = (
+            resolve_base_link(model, config.drive_link_suffix)
+            if config.drive_link_suffix
+            else self.base_link
+        )
         self.floating_base = resolve_floating_base(model, self.base_link)
         if config.virtual_omni and self.floating_base is None:
             raise RuntimeError("chassis: virtual_omni requested but no FloatingBase found")
@@ -583,6 +633,8 @@ class ChassisBridge:
         self._proc: subprocess.Popen | None = None
         self._buf = bytearray()
         self._setup_bash = setup_bash or resolve_ros2_setup("")
+        self._wheel_geometry = self._build_wheel_geometry()
+        self._apply_caster_damping()
         self._start_host()
 
     def _start_host(self) -> None:
@@ -714,6 +766,54 @@ class ChassisBridge:
         except OSError as exc:
             print(f"chassis: socket send failed: {exc}")
 
+    def _build_wheel_geometry(self):
+        if not self._wheel_joints or not self.config.differential_axis_aware:
+            return None
+        try:
+            base_pose = np.asarray(self.base_link.get_pose(self.data), dtype=np.float64).reshape(-1)
+            drive_pose = np.asarray(self.drive_link.get_pose(self.data), dtype=np.float64).reshape(-1)
+            bq = base_pose[3:7]
+            dq = drive_pose[3:7]
+            inv_b = np.array([-bq[0], -bq[1], -bq[2], bq[3]], dtype=np.float64)
+            # base (odometry) -> drive (wheel IK) quaternion.
+            self._drive_from_base_q = _quat_mul(
+                np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64), bq
+            )
+            up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            geo = []
+            for joint in self._wheel_joints:
+                link = joint.link
+                pose = np.asarray(link.get_pose(self.data), dtype=np.float64).reshape(-1)
+                axis = np.asarray(joint.axis, dtype=np.float64).reshape(-1)
+                axis_world = _quat_rotate(pose[3:7], axis)
+                inv_d = np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64)
+                axis_base = _quat_rotate(inv_d, axis_world)
+                d = np.cross(axis_base, up)
+                norm = float(np.linalg.norm(d))
+                if norm < 1e-9:
+                    return None
+                d /= norm
+                r = _quat_rotate(inv_d, pose[:3] - drive_pose[:3])
+                geo.append((d, r))
+            return geo
+        except Exception as exc:
+            print(f"chassis: axis-aware wheel geometry unavailable: {exc}")
+            return None
+
+    def _apply_caster_damping(self) -> None:
+        val = float(self.config.caster_steer_frictionloss)
+        if val <= 0:
+            return
+        for name in self.model.joint_names:
+            short = name.rsplit("/", 1)[-1]
+            if "caster" not in short or "steer" not in short:
+                continue
+            try:
+                joint = self.model.get_joint(name)
+                joint.set_frictionloss_override(self.data, [val])
+            except Exception:
+                pass
+
     def apply_and_publish(self, sim_t: float) -> None:
         self._read_cmds()
         dt = 0.01
@@ -730,7 +830,10 @@ class ChassisBridge:
 
         pose = np.asarray(self.base_link.get_pose(self.data), dtype=np.float64)
         foot_xyz, foot_q = footprint_pose_from_base(
-            pose[:3], pose[3:7], self.config.footprint_offset_xyz
+            pose[:3],
+            pose[3:7],
+            self.config.footprint_offset_xyz,
+            self.config.footprint_offset_rpy,
         )
         lin = np.asarray(self.base_link.get_linear_velocity(self.data), dtype=np.float64)
         ang = np.asarray(self.base_link.get_angular_velocity(self.data), dtype=np.float64)
@@ -755,15 +858,28 @@ class ChassisBridge:
         if radius <= 1e-9:
             radius = 0.1
         half = float(self.config.wheel_separation) * 0.5
-        vx, wz = float(self._cmd_slew[0]), float(self._cmd_slew[2])
-        v_left = vx - wz * half
-        v_right = vx + wz * half
+        vx, vy, wz = (float(x) for x in self._cmd_slew[:3])
+        if getattr(self, "_drive_from_base_q", None) is not None:
+            v_drive = _quat_rotate(
+                self._drive_from_base_q, np.array([vx, vy, 0.0], dtype=np.float64)
+            )
+            vx, vy = float(v_drive[0]), float(v_drive[1])
         sign = float(self.config.wheel_cmd_sign)
         side = self.config.wheel_side_signs
-        targets = [
-            sign * float(side[0]) * v_left / radius,
-            sign * float(side[1]) * v_right / radius,
-        ]
+        if self._wheel_geometry is not None:
+            targets = []
+            for i, (d, r) in enumerate(self._wheel_geometry):
+                v_cx = vx - wz * float(r[1])
+                v_cy = vy + wz * float(r[0])
+                w_des = (v_cx * float(d[0]) + v_cy * float(d[1])) / radius
+                targets.append(sign * float(side[i]) * w_des)
+        else:
+            v_left = vx - wz * half
+            v_right = vx + wz * half
+            targets = [
+                sign * float(side[0]) * v_left / radius,
+                sign * float(side[1]) * v_right / radius,
+            ]
         lim = abs(float(self.config.max_wheel_speed))
         kp = float(self.config.wheel_vel_kp)
         for w_des, joint, actuator in zip(targets, self._wheel_joints, self._wheel_actuators):

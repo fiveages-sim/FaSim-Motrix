@@ -13,6 +13,7 @@ from pathlib import Path
 from fasim_motrix.assets import mount_fasim_cloud_assets
 from fasim_motrix.collisions import (
     fix_unsupported_mesh_collisions,
+    suppress_fixed_joint_collisions,
     hide_wheel_collision_geoms,
     mark_wheel_collisions_as_guide,
 )
@@ -21,7 +22,11 @@ from fasim_motrix.ground import (
     fix_isaac_grid_ground,
     scene_needs_infinite_ground,
 )
-from fasim_motrix.joints import apply_mimic_equalities, remount_non_rigid_joint_bodies
+from fasim_motrix.joints import (
+    apply_mimic_equalities,
+    apply_wheel_collision_pad,
+    remount_non_rigid_joint_bodies,
+)
 from fasim_motrix.materials import (
     bake_material_input_connections,
     convert_gltf_materials,
@@ -34,7 +39,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 12
+_PREPARE_CACHE_VERSION = 13
 
 
 def _prepared_cache_root() -> Path | None:
@@ -159,7 +164,11 @@ def prepare_usd(
         bake_material_input_connections(flat) if options.bake_material_inputs else 0
     )
     omnipbr = normalize_omnipbr_shader_ids(flat) if options.normalize_omnipbr_ids else 0
+    wheel_pad = apply_wheel_collision_pad(flat, options.wheel_collision_pad)
     colliders = fix_unsupported_mesh_collisions(flat) if options.fix_mesh_collisions else 0
+    fixed_collisions = (
+        suppress_fixed_joint_collisions(flat) if options.suppress_fixed_collisions else 0
+    )
     wheel_guide = (
         mark_wheel_collisions_as_guide(flat) if options.hide_wheel_collision_visuals else 0
     )
@@ -174,8 +183,9 @@ def prepare_usd(
     print(
         f"prepared: remount={remounted} uninstance={uninstanced} "
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
+        f"fixed_collision={fixed_collisions} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
-        f"fail={cloud['failed']}) colliders={colliders} wheel_guide={wheel_guide} "
+        f"fail={cloud['failed']}) wheel_pad={wheel_pad} colliders={colliders} wheel_guide={wheel_guide} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
         f"emission={ground['emission_disabled']}, lights={ground['lights_fixed']}) "
         f"in {time.perf_counter() - t0:.1f}s -> {out}"

@@ -119,3 +119,21 @@ def test_wheeled_humanoids_use_differential_drive():
         spec = profiles[key].to_spec(Path("."))
         assert tuple(spec.wheel_velocity_joints) == wheels, key
 
+
+
+def test_aidal_wheel_contact_pad_is_wired():
+    aida = _profiles()["realman_aidal"]
+    assert aida.chassis.differential is True
+    assert aida.chassis.virtual_omni is False
+    assert aida.chassis.wheel_radius == pytest.approx(0.0884)
+    assert aida.wheel_collision_pad == pytest.approx(0.0034)
+    assert aida.to_spec(Path(".")).prepare.wheel_collision_pad == pytest.approx(
+        0.0034
+    )
+
+
+def test_aidal_defaults_to_full_body_with_chassis():
+    aida = _profiles()["realman_aidal"]
+    assert aida.ros2.mode == "full_body"
+    assert aida.ros2.enable_gripper is True
+    assert aida.chassis.enabled is True

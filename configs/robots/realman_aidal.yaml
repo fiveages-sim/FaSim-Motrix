@@ -26,3 +26,38 @@ variant_choices:
   Sensor: [sensors, none]
 pip_cameras: [chassis_camera]
 physics_hz: 200
+ros2:
+  robot: aidal
+  mode: full_body
+  namespace: ""
+  type: eg2_4c2
+  left_type: eg2_4c2
+  right_type: eg2_4c2
+  enable_gripper: true
+chassis:
+  enabled: true
+  differential: true
+  virtual_omni: false
+  base_link_suffix: "Woosh_AGV/base_footprint"
+  drive_link_suffix: "Realman_AIDAL/base_link"
+  world_frame: world
+  odom_frame: odom
+  base_frame: base_footprint
+  footprint_offset_xyz: [0.0, 0.0, 0.0]
+  cmd_vel_topic: cmd_vel
+  odom_topic: odom
+  wheel_joint_suffixes: [left_wheel_joint, right_wheel_joint]
+  wheel_separation: 0.366
+  wheel_radius: 0.0884
+  wheel_cmd_sign: 1.0
+  wheel_side_signs: [1.0, 1.0]
+  differential_axis_aware: false
+  max_linear_speed: 0.5
+  max_angular_speed: 0.5
+  max_wheel_speed: 25.0
+  linear_accel: 1.2
+  angular_accel: 2.0
+  cmd_tau: 0.12
+
+prepare:
+  wheel_collision_pad: 0.0034

@@ -215,3 +215,25 @@ def apply_mimic_equalities(
         ]
     return len(mimic_names)
 
+
+
+def apply_wheel_collision_pad(stage, pad: float) -> int:
+    """Grow drive-wheel collision cylinders by ``pad`` (Motrix-only contact fix)."""
+    from pxr import UsdGeom, UsdPhysics
+
+    if not pad:
+        return 0
+    changed = 0
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Cylinder) or not prim.HasAPI(UsdPhysics.CollisionAPI):
+            continue
+        path = str(prim.GetPath())
+        if "wheel_link" not in path or "caster" in path:
+            continue
+        attr = prim.GetAttribute("radius")
+        radius = attr.Get() if attr else None
+        if radius is None:
+            continue
+        attr.Set(float(radius) + float(pad))
+        changed += 1
+    return changed
