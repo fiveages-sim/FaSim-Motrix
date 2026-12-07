@@ -367,6 +367,27 @@ class Ros2ControlBackend:
                 head_mode = command
                 break
 
+        def _to_base(pose: Any, frame_id: Any) -> Any:
+            """Normalize controller targets into the OCS2 base frame.
+
+            The gizmo composes them with the live Motrix base-link pose, which is
+            reliable even when a fixed-base robot has no ``world`` TF frame.
+            """
+            if pose is None:
+                return None
+            source = str(frame_id or "").strip().lstrip("/")
+            target = str(self._base_frame or "base_footprint").strip().lstrip("/")
+            if not source or source == target:
+                return pose
+            fn = getattr(self._iface, "transform_pose", None)
+            if fn is None:
+                return pose
+            try:
+                transformed = fn(pose, source, target)
+            except Exception:
+                return pose
+            return transformed if transformed is not None else pose
+
         def _pose7(pose: Any) -> tuple[float, ...] | None:
             if pose is None:
                 return None
@@ -391,20 +412,28 @@ class Ros2ControlBackend:
         for side in ("left", "right"):
             handler = self.arm_handler(side)
             getter = getattr(handler, "get_target_pose", None) if handler else None
+            frame_getter = getattr(handler, "get_target_frame_id", None) if handler else None
             try:
                 pose = getter() if getter else None
+                frame = frame_getter() if frame_getter else None
             except Exception:
-                pose = None
-            targets[f"{side}_arm"] = _cached_target(f"{side}_arm", pose)
+                pose, frame = None, None
+            targets[f"{side}_arm"] = _cached_target(
+                f"{side}_arm", _to_base(pose, frame)
+            )
         try:
             body_getter = getattr(self._iface, "get_body_current_target_pose", None)
             body_pose = body_getter() if body_getter else None
+            body_frame = getattr(self._iface, "body_current_target_pose_frame_id", None)
         except Exception:
-            body_pose = None
-        targets["body"] = _cached_target("body", body_pose)
-        targets["head"] = _cached_target(
-            "head", getattr(self._iface, "head_current_target_pose", None)
-        )
+            body_pose, body_frame = None, None
+        targets["body"] = _cached_target("body", _to_base(body_pose, body_frame))
+        try:
+            head_pose = getattr(self._iface, "head_current_target_pose", None)
+            head_frame = getattr(self._iface, "head_current_target_pose_frame_id", None)
+        except Exception:
+            head_pose, head_frame = None, None
+        targets["head"] = _cached_target("head", _to_base(head_pose, head_frame))
 
         return {
             "waiting": False,
@@ -421,6 +450,7 @@ class Ros2ControlBackend:
             "has_bimanual": _cap("has_bimanual_coupling"),
             "has_home": _cap("has_home_joint_reference"),
             "targets": targets,
+            "targets_frame": "base",
         }
 
     # --- Gripper / dexterous hand ------------------------------------------

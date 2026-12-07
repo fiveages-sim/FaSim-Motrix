@@ -12,10 +12,12 @@ from pathlib import Path
 
 from fasim_motrix.assets import mount_fasim_cloud_assets
 from fasim_motrix.collisions import (
+    apply_usd_collision_groups,
     fix_unsupported_mesh_collisions,
-    suppress_fixed_joint_collisions,
     hide_wheel_collision_geoms,
     mark_wheel_collisions_as_guide,
+    suppress_fixed_joint_collisions,
+    suppress_link_collisions,
 )
 from fasim_motrix.ground import (
     add_collision_only_ground,
@@ -39,7 +41,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 13
+_PREPARE_CACHE_VERSION = 24
 
 
 def _prepared_cache_root() -> Path | None:
@@ -169,6 +171,7 @@ def prepare_usd(
     fixed_collisions = (
         suppress_fixed_joint_collisions(flat) if options.suppress_fixed_collisions else 0
     )
+    link_collisions = suppress_link_collisions(flat, options.suppress_link_collisions)
     wheel_guide = (
         mark_wheel_collisions_as_guide(flat) if options.hide_wheel_collision_visuals else 0
     )
@@ -183,7 +186,7 @@ def prepare_usd(
     print(
         f"prepared: remount={remounted} uninstance={uninstanced} "
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
-        f"fixed_collision={fixed_collisions} "
+        f"fixed_collision={fixed_collisions} link_collision={link_collisions} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
         f"fail={cloud['failed']}) wheel_pad={wheel_pad} colliders={colliders} wheel_guide={wheel_guide} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
@@ -214,6 +217,18 @@ def build_model(
 
     t0 = time.perf_counter()
     world = msd.from_file(str(usd_path))
+    if spec.disable_self_collision_links:
+        from fasim_motrix.joints import iter_links
+
+        changed = 0
+        for body in world.hierarchy.bodies:
+            for link in iter_links(body.link):
+                name = link.name or ""
+                if any(name.endswith(sfx) or name.endswith("/" + sfx) for sfx in spec.disable_self_collision_links):
+                    link.disable_self_collision = True
+                    changed += 1
+        if changed:
+            print(f"collision: disable_self_collision on {changed} link(s)")
     if spec.wheel_velocity_joints:
         converted = 0
         for actuator in world.actuators:
@@ -237,6 +252,7 @@ def build_model(
     from pxr import Usd
 
     stage = Usd.Stage.Open(str(usd_path))
+    apply_usd_collision_groups(world, stage)
     if spec.prepare.disable_near_clip and not world.visual.disable_near_clip:
         # Same knob as MJCF <visual><global _disable_near_clip="true"/>.
         # Keeps near_view≈0.01 and ignores scene bounds so close-up system /

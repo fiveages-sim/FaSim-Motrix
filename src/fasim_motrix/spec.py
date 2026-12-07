@@ -30,6 +30,8 @@ class PrepareOptions:
     # filter articulation self-collisions like PhysX, so overlapping body chunks
     # (e.g. Gento body_link1/2/3) otherwise blow up the first step.
     suppress_fixed_collisions: bool = False
+    # Deactivate collision shapes under links whose path contains any string.
+    suppress_link_collisions: tuple[str, ...] = ()
 
 
 @dataclass
@@ -55,9 +57,7 @@ class RobotSpec:
     # drive wheels) so cmd / wheel speeds can overcome caster scrub torque.
     wheel_velocity_joints: tuple[str, ...] = ()
     wheel_velocity_gain: float = 50.0
-    # PhysX/Newton mimic coefficient in the ``q_child = offset + g * q_ref``
-    # sense. 1.0 keeps authored sign; -1.0 restores the legacy CR5 flip.
-    mimic_gearing_sign: float = -1.0
+    disable_self_collision_links: tuple[str, ...] = ()
     mimic_spring_stiffness: float = 5.0e4
     mimic_spring_damping: float = 1.0e3
     convert_mimic: bool = True

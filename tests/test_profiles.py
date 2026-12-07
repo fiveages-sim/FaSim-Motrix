@@ -137,3 +137,48 @@ def test_aidal_defaults_to_full_body_with_chassis():
     assert aida.ros2.mode == "full_body"
     assert aida.ros2.enable_gripper is True
     assert aida.chassis.enabled is True
+
+
+def test_gento_defaults_to_full_body():
+    for key in ("gento_luna", "gento_skye"):
+        assert _profiles()[key].ros2.mode == "full_body"
+
+
+def test_gento_swerve_chassis_contract():
+    for key in ("gento_luna", "gento_skye"):
+        chassis = _profiles()[key].chassis
+        assert chassis.swerve is True
+        assert chassis.differential is False
+        assert chassis.virtual_omni is False
+        assert chassis.wheel_radius == pytest.approx(0.07)
+        assert chassis.wheel_velocity_gain == pytest.approx(5000.0)
+        assert chassis.swerve_steer_rate == pytest.approx(0.0)
+        assert len(chassis.steer_joint_suffixes) == 4
+        assert len(chassis.wheel_joint_suffixes) == 4
+
+
+def test_fiveages_w2_ros_and_swerve_contract():
+    w2 = _profiles()["fiveages_w2"]
+    assert w2.ros2.robot == "fiveages_w2"
+    assert w2.ros2.mode == "full_body"
+    assert w2.chassis.enabled is True
+    assert w2.chassis.swerve is True
+    assert w2.chassis.differential is False
+    assert w2.chassis.virtual_omni is False
+    assert len(w2.chassis.steer_joint_suffixes) == 4
+    assert len(w2.chassis.wheel_joint_suffixes) == 4
+
+
+def test_fiveages_wce3_ros_and_swerve_contract():
+    wce3 = _profiles()["fiveages_wce3"]
+    assert wce3.ros2.robot == "fiveages_wce3"
+    assert wce3.ros2.mode == "full_body"
+    assert wce3.ros2.type == ""
+    assert wce3.ros2.enable_gripper is True
+    assert wce3.chassis.enabled is True
+    assert wce3.chassis.swerve is True
+    assert wce3.chassis.differential is False
+    assert wce3.chassis.virtual_omni is False
+    assert len(wce3.chassis.steer_joint_suffixes) == 4
+    assert len(wce3.chassis.wheel_joint_suffixes) == 4
+    assert len(wce3.chassis.swerve_wheel_positions) == 4

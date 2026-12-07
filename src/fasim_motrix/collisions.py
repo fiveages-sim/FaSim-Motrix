@@ -181,3 +181,106 @@ def hide_wheel_collision_geoms(world, *, visual_group: int = 3) -> int:
     if hidden:
         print(f"collision: hide {hidden} collision geoms (visual group={visual_group})")
     return hidden
+
+
+def suppress_link_collisions(stage, link_markers: tuple[str, ...]) -> int:
+    """Deactivate collision shapes under links containing any marker."""
+    from pxr import Usd
+
+    markers = tuple(str(m) for m in link_markers if str(m))
+    if not markers:
+        return 0
+    disabled = 0
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if not prim.IsActive():
+            continue
+        path = str(prim.GetPath())
+        if "/collisions/" not in path:
+            continue
+        if any(marker in path for marker in markers):
+            prim.SetActive(False)
+            disabled += 1
+    if disabled:
+        print(
+            f"collision: suppress link collisions on {disabled} shapes "
+            f"({', '.join(markers)})"
+        )
+    return disabled
+
+
+def apply_usd_collision_groups(world, stage) -> int:
+    """Translate USD PhysicsCollisionGroup into MSD collision masks.
+
+    Isaac/PhysX uses ``CollectionAPI:colliders`` includes/excludes plus
+    ``physics:filteredGroups``.  Motrix has no PhysX groups, but its
+    collide_group/collide_with masks express the same filtering; links omitted
+    from a group (e.g. dexterous-hand fingers) keep their self-collision.
+    """
+    from pxr import Usd
+
+    from fasim_motrix.joints import iter_links
+
+    definitions = []
+    for prim in stage.Traverse():
+        if prim.GetTypeName() != "PhysicsCollisionGroup" or not prim.IsActive():
+            continue
+        path = str(prim.GetPath())
+
+        def _targets(rel_name: str) -> list[str]:
+            rel = prim.GetRelationship(rel_name)
+            return [str(t) for t in rel.GetTargets()] if rel else []
+
+        definitions.append(
+            {
+                "path": path,
+                "includes": _targets("collection:colliders:includes"),
+                "excludes": _targets("collection:colliders:excludes"),
+                "filtered": _targets("physics:filteredGroups"),
+            }
+        )
+    if not definitions:
+        return 0
+
+    group_bit = {d["path"]: 1 << (i + 1) for i, d in enumerate(definitions)}
+    all_mask = (1 << (len(definitions) + 1)) - 1
+    # One collide group per link; later groups cannot override membership.
+    link_group: dict[str, int] = {}
+    link_filtered: dict[str, int] = {}
+    for d in definitions:
+        bit = group_bit[d["path"]]
+        filtered = 0
+        for target in d["filtered"]:
+            if target in group_bit:
+                filtered |= group_bit[target]
+        for body in world.hierarchy.bodies:
+            for link in iter_links(body.link):
+                name = link.name or ""
+                if any(name.startswith(p) for p in d["excludes"]):
+                    continue
+                if not any(name.startswith(p) for p in d["includes"]):
+                    continue
+                if name in link_group:
+                    continue
+                link_group[name] = bit
+                link_filtered[name] = filtered
+
+    geoms = 0
+    for body in world.hierarchy.bodies:
+        for link in iter_links(body.link):
+            name = link.name or ""
+            group = link_group.get(name, 0)
+            filtered = link_filtered.get(name, 0)
+            mask_with = all_mask & ~filtered if group else all_mask
+            for geom in link.geoms or []:
+                try:
+                    geom.collision_mask.collide_group = group
+                    geom.collision_mask.collide_with = mask_with
+                    geoms += 1
+                except Exception:
+                    pass
+    if geoms:
+        print(
+            f"collision: USD groups -> {len(definitions)} group(s), "
+            f"{len(link_group)} links, {geoms} geoms"
+        )
+    return geoms

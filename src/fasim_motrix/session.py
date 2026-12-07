@@ -402,6 +402,34 @@ def run_session(profile: RobotProfile, args: Any) -> None:
     )
 
     data = mx.SceneData(model)
+    initial_positions = getattr(profile, "initial_joint_positions", None) or {}
+    if initial_positions:
+        applied: list[str] = []
+        for key, value in initial_positions.items():
+            joint = next(
+                (
+                    model.get_joint(name)
+                    for name in model.joint_names
+                    if name.rsplit("/", 1)[-1] == key
+                ),
+                None,
+            )
+            if joint is None:
+                continue
+            try:
+                joint.set_dof_pos(data, np.array([float(value)], dtype=np.float32))
+            except Exception:
+                continue
+            for actuator_name in model.actuator_names:
+                leaf = actuator_name.rsplit("/", 1)[-1]
+                if leaf in (f"{key}_actuator", key) or leaf.startswith(f"{key}_actuator"):
+                    try:
+                        model.get_actuator(actuator_name).set_ctrl(data, float(value))
+                    except Exception:
+                        pass
+            applied.append(f"{key}={float(value):g}")
+        if applied:
+            _startup_log("initial joint positions: " + ", ".join(applied))
     n_wrap = wrap_revolute_dof_pos(model, data)
     if n_wrap:
         print(f"wrapped {n_wrap} revolute DoF(s) into (-π, π]")
@@ -586,7 +614,9 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 if want_ros2_ui and ros2_ui_state is not None:
                     from fasim_motrix.ui_gizmos import WbcGizmoOverlay
 
-                    gizmo_panel = WbcGizmoOverlay(render, model, ros2_ui_state)
+                    gizmo_panel = WbcGizmoOverlay(
+                        render, model, ros2_ui_state, frames=ros2_task_frames
+                    )
                     if gizmo_panel.available:
                         _startup_log(
                             "OCS2 gizmos: " + ", ".join(gizmo_panel.parts)

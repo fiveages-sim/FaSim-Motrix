@@ -36,8 +36,6 @@ variant_choices:
 ee_variant_sets: {left: EE_Left, right: EE_Right}
 pip_cameras: [head_camera, dex1_left_camera, dex1_right_camera]
 physics_hz: 200
-mimic:
-  gearing_sign: 1.0
 ros2:
   robot: unitree_g1d
   mode: full_body

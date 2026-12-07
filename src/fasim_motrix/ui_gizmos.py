@@ -8,7 +8,9 @@ to the live link pose when a target has not been published yet.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
+
+import numpy as np
 
 from fasim_motrix.ui_ros2_backend import FSM_OCS2
 
@@ -17,6 +19,8 @@ _LINK_SUFFIXES: dict[str, tuple[str, ...]] = {
     "left_arm": (
         "left_eef",
         "left_tcp",
+        "Left_Arm/link7/tcp/RG75/gripper_base",
+        "Left_Arm/link7",
         "left_link7/Galbot_Gripper/gripper_flange",
         "left_gripper_tcp_link",
         "left_gripper_flange",
@@ -29,6 +33,8 @@ _LINK_SUFFIXES: dict[str, tuple[str, ...]] = {
     "right_arm": (
         "right_eef",
         "right_tcp",
+        "Right_Arm/link7/tcp/RG75/gripper_base",
+        "Right_Arm/link7",
         "right_link7/Galbot_Gripper/gripper_flange",
         "right_gripper_tcp_link",
         "right_gripper_flange",
@@ -43,7 +49,9 @@ _LINK_SUFFIXES: dict[str, tuple[str, ...]] = {
         "body_link",
         "torso",
         "torso_link",
+        "stand_link3/Torso/stand_link3",
         "body_yaw_link",
+        "body_link4",
         "body_link1",
     ),
     "head": (
@@ -77,6 +85,45 @@ _AXIS_LENGTH = {
 }
 
 
+def _quat_rotate(quat: np.ndarray, vec: np.ndarray) -> np.ndarray:
+    x, y, z, w = (float(v) for v in quat)
+    vx, vy, vz = (float(v) for v in vec)
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return np.array(
+        [
+            vx + w * tx + (y * tz - z * ty),
+            vy + w * ty + (z * tx - x * tz),
+            vz + w * tz + (x * ty - y * tx),
+        ]
+    )
+
+
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = (float(v) for v in a)
+    bx, by, bz, bw = (float(v) for v in b)
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    )
+
+
+def _match_frame_link(names: Sequence[str], frame: str) -> int | None:
+    """Resolve a controller frame name to a Motrix link index."""
+    frame = frame.lstrip("/")
+    if not frame:
+        return None
+    for index, name in enumerate(names):
+        if name == frame or name.endswith("/" + frame):
+            return index
+    return None
+
+
 def _color(rgb: tuple[float, float, float]):
     from motrixsim.render import Color
 
@@ -86,13 +133,38 @@ def _color(rgb: tuple[float, float, float]):
 class WbcGizmoOverlay:
     """Draw OCS2 control-point markers every render frame."""
 
-    def __init__(self, render, model, ui_state: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        render,
+        model,
+        ui_state: dict[str, Any],
+        frames: dict[str, str] | None = None,
+    ) -> None:
         self._render = render
         self._ui = ui_state
         self._model = model
         names = [str(n) for n in model.link_names]
         self._links: dict[str, int] = {}
+        # OCS2 controller parameters (task/humanoid .info) carry the authoritative
+        # frame names; resolve them to Motrix links first, then fall back to the
+        # heuristic suffix table for frames without a rigid-body link (e.g.
+        # massless *_eef frames).
+        frame_keys = {
+            "left_arm": "eeFrame",
+            "right_arm": "eeFrame1",
+            "body": "bodyFrame",
+            "head": "headFrame",
+        }
+        for part, key in frame_keys.items():
+            frame = (frames or {}).get(key, "").strip()
+            if not frame:
+                continue
+            idx = _match_frame_link(names, frame)
+            if idx is not None:
+                self._links[part] = idx
         for part, suffixes in _LINK_SUFFIXES.items():
+            if part in self._links:
+                continue
             for suffix in suffixes:
                 hits = [
                     (index, name)
@@ -105,6 +177,14 @@ class WbcGizmoOverlay:
                 if hits:
                     self._links[part] = hits[0][0]
                     break
+        self._base_link: int | None = None
+        for suffix in ("base_footprint", "base_link"):
+            for index, name in enumerate(names):
+                if name == suffix or name.endswith("/" + suffix):
+                    self._base_link = index
+                    break
+            if self._base_link is not None:
+                break
         self._colors = {
             "left_arm": _color(_COLOR_LEFT),
             "right_arm": _color(_COLOR_RIGHT),
@@ -148,6 +228,16 @@ class WbcGizmoOverlay:
         if poses is not None and getattr(poses, "ndim", 2) == 3:
             poses = poses[0]
         targets = wbc.get("targets") or {}
+        base_pose = None
+        if wbc.get("targets_frame") == "base" and self._base_link is not None:
+            try:
+                bp = self._model.get_link_poses(data, indices=[self._base_link])
+                bp = np.asarray(bp, dtype=np.float64)
+                if bp.ndim == 3:
+                    bp = bp[0]
+                base_pose = bp[0]
+            except Exception:
+                base_pose = None
         gizmos = self._render.gizmos
         for row, part in enumerate(self._links):
             # Body/head have a teleop target only in TRACKING; other modes
@@ -158,8 +248,11 @@ class WbcGizmoOverlay:
                 continue
             target = targets.get(part)
             if target is not None:
-                pos = target[:3]
-                quat = target[3:7]
+                pos = np.asarray(target[:3], dtype=np.float64)
+                quat = np.asarray(target[3:7], dtype=np.float64)
+                if base_pose is not None:
+                    pos = base_pose[:3] + _quat_rotate(base_pose[3:7], pos)
+                    quat = _quat_mul(base_pose[3:7], quat)
             elif poses is not None:
                 pos = poses[row][:3]
                 quat = poses[row][3:7]

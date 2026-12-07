@@ -2,6 +2,11 @@ key: fiveages_wce3
 label: FiveAges WCE3
 robot_usd: robots/humanoid/FiveAges/Gen3/WCE3/FiveAges_WCE3.usda
 robot_prim_name: FiveAges_WCE3
+env_dir: robots/humanoid/FiveAges/Gen3/WCE3/env
+default_env: fiveages
+variant_env_overrides:
+  Physics: physx
+  ROS: none
 variant_defaults:
   Physics: physx
   visual: orange
@@ -25,3 +30,37 @@ variant_choices:
   Sensor: [none, sensors]
 pip_cameras: [head_camera, head_camera_front, head_camera_l, head_camera_r]
 physics_hz: 200
+ros2:
+  robot: fiveages_wce3
+  mode: full_body
+  namespace: ""
+  enable_gripper: true
+chassis:
+  enabled: true
+  swerve: true
+  differential: false
+  virtual_omni: false
+  base_link_suffix: "CE_Chassis/base_footprint"
+  drive_link_suffix: "CE_Chassis/base_footprint"
+  base_frame: base_footprint
+  footprint_offset_xyz: [0.0, 0.0, 0.0]
+  cmd_vel_topic: cmd_vel
+  odom_topic: odom
+  steer_joint_suffixes: [fl_steer_joint, rl_steer_joint, rr_steer_joint, fr_steer_joint]
+  wheel_joint_suffixes: [fl_wheel_joint, rl_wheel_joint, rr_wheel_joint, fr_wheel_joint]
+  swerve_wheel_positions: [[0.145, 0.233], [-0.315, 0.233], [-0.315, -0.233], [0.145, -0.233]]
+  swerve_linear_gain: 14.28
+  swerve_angular_gain: 1.04
+  swerve_flip_velocity_scale: 0.35
+  swerve_steer_rate: 0.0
+  swerve_wheel_accel: 0.0
+  swerve_steer_blend: false
+  swerve_max_steer_deg: 150.0
+  wheel_radius: 0.07
+  wheel_velocity_gain: 5000.0
+  max_linear_speed: 0.5
+  max_angular_speed: 0.5
+  max_wheel_speed: 25.0
+  linear_accel: 1.2
+  angular_accel: 2.0
+  cmd_tau: 0.12

@@ -86,6 +86,7 @@ class ChassisConfig:
     # Drive: mecanum > differential > virtual_omni.
     mecanum: bool = False
     differential: bool = False
+    swerve: bool = False
     virtual_omni: bool = True
     # Prefer isaacmecanumwheel:* from prepared USD when True (Isaac OmniGraph path).
     mecanum_from_usd: bool = True
@@ -115,6 +116,18 @@ class ChassisConfig:
     wheel_yaws_deg: tuple[float, ...] = _GALBOT_WHEEL_YAWS_DEG
     mecanum_angles_deg: tuple[float, ...] = _GALBOT_MECANUM_ANGLES_DEG
     wheel_joint_suffixes: tuple[str, ...] = _GALBOT_WHEEL_JOINT_SUFFIXES
+    steer_joint_suffixes: tuple[str, ...] = ()
+    swerve_wheel_positions: tuple[tuple[float, float], ...] = ()
+    swerve_linear_gain: float = 14.28
+    swerve_angular_gain: float = 1.04
+    swerve_flip_velocity_scale: float = 0.35
+    swerve_steer_rate: float = 2.0  # rad/s steering slew limit
+    swerve_wheel_accel: float = 8.0  # rad/s^2 wheel-speed slew
+    swerve_steer_limit_deg: float = 90.0
+    swerve_max_steer_deg: float = 150.0
+    swerve_steer_blend: bool = True
+    swerve_auto_center: bool = True
+    swerve_center_rate: float = 2.0  # rad/s when cmd_vel is zero
     wheel_axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
     up_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
     # Optional motor torque assist on top of set_dof_vel (usually leave 0).
@@ -149,12 +162,13 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
 
     mecanum = bool(raw.get("mecanum", False))
     differential = bool(raw.get("differential", False))
+    swerve = bool(raw.get("swerve", False))
     # If a wheel drive mode is requested and virtual_omni not explicitly set,
     # prefer wheels; virtual_omni stays the fallback.
     if "virtual_omni" in raw:
         virtual_omni = bool(raw.get("virtual_omni"))
     else:
-        virtual_omni = not (mecanum or differential)
+        virtual_omni = not (mecanum or differential or swerve)
 
     wheel_radius = float(raw.get("wheel_radius", _GALBOT_WHEEL_RADIUS))
     if "wheel_radii" in raw and raw.get("wheel_radii"):
@@ -174,6 +188,8 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         cmd_vel_topic=str(raw.get("cmd_vel_topic") or "cmd_vel"),
         odom_topic=str(raw.get("odom_topic") or "odom"),
         mecanum=mecanum,
+        differential=differential,
+        swerve=swerve,
         virtual_omni=virtual_omni,
         mecanum_from_usd=bool(raw.get("mecanum_from_usd", True)),
         max_linear_speed=float(raw.get("max_linear_speed", 0.5)),
@@ -191,10 +207,28 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         wheel_joint_suffixes=tuple(
             str(s) for s in (raw.get("wheel_joint_suffixes") or _GALBOT_WHEEL_JOINT_SUFFIXES)
         ),
+        steer_joint_suffixes=tuple(
+            str(s) for s in (raw.get("steer_joint_suffixes") or ())
+        ),
+        swerve_wheel_positions=tuple(
+            (float(p[0]), float(p[1]))
+            for p in (raw.get("swerve_wheel_positions") or ())
+        ),
+        swerve_linear_gain=float(raw.get("swerve_linear_gain", 14.28)),
+        swerve_angular_gain=float(raw.get("swerve_angular_gain", 1.04)),
+        swerve_flip_velocity_scale=float(
+            raw.get("swerve_flip_velocity_scale", 0.35)
+        ),
+        swerve_steer_rate=float(raw.get("swerve_steer_rate", 2.0)),
+        swerve_wheel_accel=float(raw.get("swerve_wheel_accel", 8.0)),
+        swerve_steer_limit_deg=float(raw.get("swerve_steer_limit_deg", 90.0)),
+        swerve_max_steer_deg=float(raw.get("swerve_max_steer_deg", 150.0)),
+        swerve_steer_blend=bool(raw.get("swerve_steer_blend", True)),
+        swerve_auto_center=bool(raw.get("swerve_auto_center", True)),
+        swerve_center_rate=float(raw.get("swerve_center_rate", 2.0)),
         wheel_axis=_vec3("wheel_axis", (1.0, 0.0, 0.0)),
         up_axis=_vec3("up_axis", (0.0, 0.0, 1.0)),
         wheel_vel_kp=float(raw.get("wheel_vel_kp", 0.0)),
-        differential=differential,
         wheel_separation=float(raw.get("wheel_separation", 0.4)),
         wheel_cmd_sign=float(raw.get("wheel_cmd_sign", 1.0)),
         wheel_side_signs=(
@@ -533,6 +567,17 @@ def resolve_floating_base(model, base_link):
     return None
 
 
+def resolve_joints(model, suffixes: tuple[str, ...]):
+    names = list(model.joint_names)
+    out = []
+    for suffix in suffixes:
+        hits = [n for n in names if n.endswith(suffix) or n.endswith("/" + suffix)]
+        if len(hits) != 1:
+            raise RuntimeError(f"chassis: expected one joint for {suffix!r}, got {hits}")
+        out.append(model.get_joint(hits[0]))
+    return out
+
+
 def resolve_wheel_actuators(model, suffixes: tuple[str, ...]):
     joint_names = list(model.joint_names)
     actuator_names = list(model.actuator_names)
@@ -606,12 +651,32 @@ class ChassisBridge:
             raise RuntimeError("chassis: virtual_omni requested but no FloatingBase found")
         self._wheel_joints = []
         self._wheel_actuators = []
+        self._steer_joints = []
+        self._steer_actuators = []
+        self._swerve_wheels = []
+        self._swerve_prev_pos = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_prev_vel = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_prev_cmd_vel = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_has_prev = False
         self._mecanum_J: np.ndarray | None = None
         if config.differential:
             self._wheel_joints, self._wheel_actuators = resolve_wheel_actuators(
                 model, config.wheel_joint_suffixes
             )
-        if config.mecanum:
+        if config.swerve:
+            self._wheel_joints, self._wheel_actuators = resolve_wheel_actuators(
+                model, config.wheel_joint_suffixes
+            )
+            self._steer_joints, self._steer_actuators = resolve_wheel_actuators(
+                model, config.steer_joint_suffixes
+            )
+            if len(self._steer_joints) != len(self._wheel_joints):
+                raise RuntimeError(
+                    "chassis: swerve needs one steer joint per wheel: "
+                    f"{len(self._steer_joints)} vs {len(self._wheel_joints)}"
+                )
+            self._swerve_wheels = self._build_swerve_wheels()
+        elif config.mecanum:
             self._wheel_joints, self._wheel_actuators = resolve_wheel_actuators(
                 model, config.wheel_joint_suffixes
             )
@@ -705,6 +770,8 @@ class ChassisBridge:
                 pass
         if self.config.mecanum:
             mode = "mecanum"
+        elif self.config.swerve:
+            mode = "swerve"
         elif self.config.differential:
             mode = "differential"
         elif self.config.virtual_omni:
@@ -775,10 +842,10 @@ class ChassisBridge:
             bq = base_pose[3:7]
             dq = drive_pose[3:7]
             inv_b = np.array([-bq[0], -bq[1], -bq[2], bq[3]], dtype=np.float64)
-            # base (odometry) -> drive (wheel IK) quaternion.
             self._drive_from_base_q = _quat_mul(
                 np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64), bq
             )
+            inv_d = np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64)
             up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
             geo = []
             for joint in self._wheel_joints:
@@ -786,7 +853,6 @@ class ChassisBridge:
                 pose = np.asarray(link.get_pose(self.data), dtype=np.float64).reshape(-1)
                 axis = np.asarray(joint.axis, dtype=np.float64).reshape(-1)
                 axis_world = _quat_rotate(pose[3:7], axis)
-                inv_d = np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64)
                 axis_base = _quat_rotate(inv_d, axis_world)
                 d = np.cross(axis_base, up)
                 norm = float(np.linalg.norm(d))
@@ -799,6 +865,108 @@ class ChassisBridge:
         except Exception as exc:
             print(f"chassis: axis-aware wheel geometry unavailable: {exc}")
             return None
+
+    def _build_swerve_wheels(self):
+        drive_pose = np.asarray(self.drive_link.get_pose(self.data), dtype=np.float64).reshape(-1)
+        dq = drive_pose[3:7]
+        inv_d = np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64)
+        configured = list(self.config.swerve_wheel_positions)
+        out = []
+        for i, (steer, wheel, actuator) in enumerate(
+            zip(self._steer_joints, self._wheel_joints, self._wheel_actuators)
+        ):
+            if i < len(configured):
+                r = np.array([configured[i][0], configured[i][1], 0.0])
+            else:
+                pose = np.asarray(wheel.link.get_pose(self.data), dtype=np.float64).reshape(-1)
+                r = _quat_rotate(inv_d, pose[:3] - drive_pose[:3])
+            out.append((r, steer, wheel, actuator))
+        return out
+
+    @staticmethod
+    def _wrap_pi(angle: float) -> float:
+        return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _apply_swerve(self, dt: float) -> None:
+        """Isaac ROS_Steering_Controller kinematics (4WS4WD)."""
+        vx = float(self._cmd_slew[0])
+        vy = float(self._cmd_slew[1])
+        omega_cmd = float(self._cmd_slew[2])
+        omega = omega_cmd * float(self.config.swerve_angular_gain)
+        flip = max(0.0, min(1.0, float(self.config.swerve_flip_velocity_scale)))
+        pos = [0.0, 0.0, 0.0, 0.0]
+        vel = [0.0, 0.0, 0.0, 0.0]
+        for i, (r, steer, wheel, actuator) in enumerate(self._swerve_wheels):
+            x_i, y_i = float(r[0]), float(r[1])
+            vxi = vx - omega * y_i
+            vyi = vy + omega * x_i
+            angle = math.atan2(vyi, vxi)
+            speed = math.hypot(vxi, vyi)
+            if speed < 1e-6:
+                pos[i] = self._swerve_prev_pos[i] if self._swerve_has_prev else 0.0
+                vel[i] = 0.0
+                continue
+            a = self._wrap_pi(angle)
+            b = self._wrap_pi(angle + math.pi)
+            ref = self._swerve_prev_pos[i] if self._swerve_has_prev else 0.0
+            da = abs(self._wrap_pi(a - ref))
+            db = abs(self._wrap_pi(b - ref))
+            if db <= da:
+                pos[i], vel[i] = b, -speed
+            else:
+                pos[i], vel[i] = a, speed
+            # Never park a wheel near +/-180 deg: the Linkhou steering
+            # linkage locks there.  (angle-180, -v) is the same motion and
+            # keeps the wheel in the usable range.
+            max_abs = math.radians(max(0.0, float(self.config.swerve_max_steer_deg)))
+            if abs(pos[i]) > max_abs:
+                pos[i] = self._wrap_pi(pos[i] + math.pi)
+                vel[i] = -vel[i]
+            if (
+                self._swerve_has_prev
+                and abs(self._swerve_prev_vel[i]) > 1e-6
+                and abs(vel[i]) > 1e-6
+                and self._swerve_prev_vel[i] * vel[i] < 0
+                and flip < 1.0
+            ):
+                vel[i] *= flip
+        gain = float(self.config.swerve_linear_gain)
+        centering = math.hypot(vx, vy) < 1e-4 and abs(omega_cmd) < 1e-4
+        if centering:
+            vel = [0.0, 0.0, 0.0, 0.0]
+            if self.config.swerve_auto_center:
+                pos = [0.0, 0.0, 0.0, 0.0]
+            else:
+                pos = list(self._swerve_prev_pos) if self._swerve_has_prev else [0.0] * 4
+        if centering and self.config.swerve_auto_center:
+            # Vehicle is stopped: returning the steering to zero cannot scrub
+            # the tires, so let the position actuator center immediately.
+            max_step = 0.0
+        else:
+            max_step = max(0.0, float(self.config.swerve_steer_rate)) * max(
+                1e-4, float(dt)
+            )
+        for i, (_, steer, wheel, actuator) in enumerate(self._swerve_wheels):
+            steer_act = self._steer_actuators[i]
+            current = float(
+                np.asarray(steer.get_dof_pos(self.data), dtype=np.float64).reshape(-1)[0]
+            )
+            delta = self._wrap_pi(pos[i] - current)
+            if max_step > 0.0:
+                delta = max(-max_step, min(max_step, delta))
+            steer_act.set_ctrl(self.data, current + delta)
+            target = vel[i] * gain
+            max_dv = max(0.0, float(self.config.swerve_wheel_accel)) * max(
+                1e-4, float(dt)
+            )
+            prev_cmd = self._swerve_prev_cmd_vel[i]
+            if max_dv > 0.0:
+                target = prev_cmd + max(-max_dv, min(max_dv, target - prev_cmd))
+            actuator.set_ctrl(self.data, target)
+            self._swerve_prev_cmd_vel[i] = target
+        self._swerve_prev_pos = pos
+        self._swerve_prev_vel = vel
+        self._swerve_has_prev = True
 
     def _apply_caster_damping(self) -> None:
         val = float(self.config.caster_steer_frictionloss)
@@ -823,6 +991,8 @@ class ChassisBridge:
         self._filter_and_slew_cmd(dt)
         if self.config.mecanum and self._mecanum_J is not None:
             self._apply_mecanum()
+        elif self.config.swerve:
+            self._apply_swerve(dt)
         elif self.config.differential:
             self._apply_differential()
         elif self.config.virtual_omni:
