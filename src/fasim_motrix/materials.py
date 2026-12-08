@@ -418,6 +418,28 @@ def fix_physics_only_material_bindings(stage) -> int:
     return fixed
 
 
+def ensure_material_binding_api(stage) -> int:
+    """Apply ``UsdShade.MaterialBindingAPI`` on prims with authored ``material:binding*`` rels."""
+    from pxr import Usd, UsdShade
+
+    applied = 0
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if prim.IsPseudoRoot() or prim.HasAPI(UsdShade.MaterialBindingAPI):
+            continue
+        has_binding = any(
+            rel.GetName() == "material:binding"
+            or rel.GetName().startswith("material:binding:")
+            for rel in prim.GetRelationships()
+        )
+        if not has_binding:
+            continue
+        UsdShade.MaterialBindingAPI.Apply(prim)
+        applied += 1
+    if applied:
+        print(f"material: applied MaterialBindingAPI on {applied} prim(s)")
+    return applied
+
+
 def explode_instances(stage) -> int:
     """Clear ``instanceable`` so nested materials become editable after flatten."""
     from pxr import Usd

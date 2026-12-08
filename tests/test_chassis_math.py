@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import math
+import os
+import socket
+import subprocess
+from pathlib import Path
 
 import numpy as np
 
 from fasim_motrix.chassis import (
+    ChassisHostHandle,
     _slew,
     _yaw_deg_from_quat_wxyz,
     apply_isaac_mecanum_wheels,
@@ -101,3 +106,39 @@ def test_apply_isaac_mecanum_wheels_overrides_config():
     assert out.wheel_joint_suffixes == ("wheelA_joint", "wheelB_joint")
     assert out.wheel_radii == (0.05, 0.06)
     assert out.mecanum_angles_deg == (45.0, 45.0)
+
+
+def test_chassis_host_handle_close_and_take(tmp_path: Path):
+    sock_path = tmp_path / "a.sock"
+    err_path = tmp_path / "a.sock.err"
+    err_path.write_text("err", encoding="utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(str(sock_path))
+    sock.listen(1)
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+
+    handle = ChassisHostHandle(
+        sock_path=str(sock_path),
+        err_path=str(err_path),
+        listen=sock,
+        proc=proc,
+    )
+    # take() transfers ownership so close() becomes a no-op.
+    taken_sock, taken_err, taken_listen, taken_proc = handle.take()
+    handle.close()
+    assert taken_proc.poll() is None
+    assert Path(taken_sock).exists()
+    assert Path(taken_err).exists()
+
+    # Re-wrapping in a fresh handle and calling close() terminates proc and unlinks files.
+    reowned = ChassisHostHandle(
+        sock_path=taken_sock,
+        err_path=taken_err,
+        listen=taken_listen,
+        proc=taken_proc,
+    )
+    reowned.close()
+    assert taken_proc.poll() is not None
+    assert not sock_path.exists()
+    assert not err_path.exists()
+    assert os.fspath(sock_path) == taken_sock

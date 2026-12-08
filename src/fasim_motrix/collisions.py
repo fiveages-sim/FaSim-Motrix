@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
+from fasim_motrix import log
+
 
 def fix_unsupported_mesh_collisions(
     stage,
@@ -376,11 +380,6 @@ def add_world_bounding_box_colliders(stage) -> int:
                 continue
             center = (r.GetMin() + r.GetMax()) * 0.5
             size = r.GetMax() - r.GetMin()
-            # Thicken the thin tabletop slab downwards so SDF/convex props cannot
-            # slowly tunnel through it; top surface stays at the same height.
-            thick = max(float(size[2]), 0.20)
-            center = Gf.Vec3d(center[0], center[1], center[2] - (thick - float(size[2])) * 0.5)
-            size = Gf.Vec3d(size[0], size[1], thick)
             name = str(node.GetPath()).strip("/").replace("/", "_")
             cube = UsdGeom.Cube.Define(stage, f"/World/_world_colliders/{name}")
             cube.GetSizeAttr().Set(1.0)
@@ -692,7 +691,7 @@ def hide_wheel_collision_geoms(world, *, visual_group: int = 3) -> int:
             if changed:
                 link.geoms = geoms
     if hidden:
-        print(f"collision: hide {hidden} collision geoms (visual group={visual_group})")
+        log.detail("collision", f"hide {hidden} collision geoms (visual group={visual_group})")
     return hidden
 
 
@@ -801,9 +800,10 @@ def apply_usd_collision_groups(world, stage) -> int:
                 except Exception:
                     pass
     if geoms:
-        print(
-            f"collision: USD groups -> {len(definitions)} group(s), "
-            f"{len(link_group)} links, {geoms} geoms"
+        log.detail(
+            "collision",
+            f"USD groups -> {len(definitions)} group(s), "
+            f"{len(link_group)} links, {geoms} geoms",
         )
     return geoms
 
@@ -850,14 +850,16 @@ def apply_physx_convex_limits(world, stage) -> int:
     except Exception:
         return 0
     if values:
-        print(
-            f"collision: PhysX maxConvexHulls={max_hulls} "
-            f"({len(values)} meshes, merge=True, cap={runtime_cap}) -> Motrix CoACD"
+        log.detail(
+            "collision",
+            f"PhysX maxConvexHulls={max_hulls} "
+            f"({len(values)} meshes, merge=True, cap={runtime_cap}) -> Motrix CoACD",
         )
     else:
-        print(
-            f"collision: CoACD merge=True max_convex_hull={max_hulls} "
-            f"threshold=0.08 cap={runtime_cap}"
+        log.detail(
+            "collision",
+            f"CoACD merge=True max_convex_hull={max_hulls} "
+            f"threshold=0.08 cap={runtime_cap}",
         )
     return len(values)
 
@@ -897,7 +899,7 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
             for geom in link.geoms or []:
                 _patch_geom(geom)
     if fixed:
-        print(f"collision: hard contact erp 0 -> {erp:g} on {fixed} geom(s)")
+        log.detail("collision", f"hard contact erp 0 -> {erp:g} on {fixed} geom(s)")
     return fixed
 
 
@@ -1037,3 +1039,535 @@ def add_scaled_visual_duplicate(stage, marker: str, factor: float) -> int:
     UsdGeom.Imageable(src).CreatePurposeAttr().Set(UsdGeom.Tokens.guide)
     print(f"visual: added scaled duplicate for {marker}")
     return 1
+
+
+def _coacd_cache_root() -> Path | None:
+    """Return on-disk cache root for CoACD decompositions, or None when disabled."""
+    import os
+    from pathlib import Path
+
+    raw = os.environ.get("FASIM_MOTRIX_COACD_CACHE", "").strip()
+    if raw.lower() in ("0", "false", "off", "none"):
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".cache" / "motrixsim" / "fasim_coacd"
+
+
+_SUPPORT_DIRS = None
+
+
+def _fibonacci_support_dirs(n: int = 56):
+    import numpy as np
+
+    global _SUPPORT_DIRS
+    if _SUPPORT_DIRS is not None and len(_SUPPORT_DIRS) == n:
+        return _SUPPORT_DIRS
+    dirs = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+    k = max(0, n - len(dirs))
+    phi = math.pi * (3.0 - math.sqrt(5.0))
+    for i in range(k):
+        y = 1.0 - (i / float(max(k - 1, 1))) * 2.0
+        r = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = phi * i
+        dirs.append([math.cos(theta) * r, y, math.sin(theta) * r])
+    arr = np.asarray(dirs, dtype=np.float64)
+    arr /= np.linalg.norm(arr, axis=1, keepdims=True)
+    if n == 56:
+        _SUPPORT_DIRS = arr
+    return arr
+
+
+def _geom_abs_scale(geom, asset):
+    import numpy as np
+
+    scale = np.ones(3, dtype=np.float64)
+    mt = getattr(geom, "mesh_transform", None)
+    variant = getattr(mt, "variant", None)
+    if variant == "scale":
+        scale *= np.abs(np.asarray(mt.value, dtype=np.float64).reshape(3))
+    elif variant == "linear":
+        mat = np.asarray(mt.value, dtype=np.float64).reshape(3, 3)
+        scale *= np.linalg.norm(mat, axis=0)
+    at = getattr(asset, "transform", None)
+    lin = getattr(at, "linear", None)
+    if lin is not None:
+        mat = np.asarray(lin, dtype=np.float64).reshape(3, 3)
+        scale *= np.linalg.norm(mat, axis=0)
+    return np.maximum(scale, 1e-12)
+
+
+def _quickhull_decimate_part(
+    pts_raw,
+    scale,
+    *,
+    min_vol: float = 2.0e-7,
+    min_extent: float = 2.5e-4,
+    eps: float = 1e-6,
+):
+    """Simplify a convex cluster to its 3D Quickhull over Fibonacci extreme points.
+
+    Filters out parts whose scaled meter volume/extent would trigger MotrixSim
+    ``VolumeTooSmall`` / fallback warnings while preserving the enclosing shape.
+    Returns ``(verts_raw_f32, tris_i32)`` or ``None`` if degenerate.
+    """
+    import numpy as np
+
+    pts_r = np.asarray(pts_raw, dtype=np.float64).reshape(-1, 3)
+    if len(pts_r) < 4:
+        return None
+    pts_m = pts_r * np.asarray(scale, dtype=np.float64).reshape(1, 3)
+    dirs = _fibonacci_support_dirs()
+    idx = np.unique(np.argmax(dirs @ pts_m.T, axis=1))
+    if len(idx) < 4:
+        return None
+    pm = pts_m[idx]
+    pr = pts_r[idx]
+
+    i0 = int(np.argmin(pm[:, 0]))
+    d0 = np.linalg.norm(pm - pm[i0], axis=1)
+    i1 = int(np.argmax(d0))
+    if d0[i1] < 1e-4:
+        return None
+    u = (pm[i1] - pm[i0]) / d0[i1]
+    d_line = np.linalg.norm(np.cross(pm - pm[i0], u), axis=1)
+    i2 = int(np.argmax(d_line))
+    if d_line[i2] < 1e-4:
+        return None
+    n012 = np.cross(pm[i1] - pm[i0], pm[i2] - pm[i0])
+    n012_len = float(np.linalg.norm(n012))
+    if n012_len < 1e-12:
+        return None
+    n012 /= n012_len
+    d_plane = np.abs((pm - pm[i0]) @ n012)
+    i3 = int(np.argmax(d_plane))
+    if d_plane[i3] < 1e-4:
+        return None
+
+    tet = [i0, i1, i2, i3]
+    center = pm[tet].mean(axis=0)
+    faces: list[tuple[int, int, int]] = []
+    for a, b, c in ((i0, i1, i2), (i0, i2, i3), (i0, i3, i1), (i1, i3, i2)):
+        n = np.cross(pm[b] - pm[a], pm[c] - pm[a])
+        if float(n @ (pm[a] - center)) < 0.0:
+            b, c = c, b
+        faces.append((a, b, c))
+
+    used = set(tet)
+    for _ in range(len(pm)):
+        f_arr = np.asarray(faces, dtype=np.int32)
+        n_vec = np.cross(pm[f_arr[:, 1]] - pm[f_arr[:, 0]], pm[f_arr[:, 2]] - pm[f_arr[:, 0]])
+        ln = np.linalg.norm(n_vec, axis=1, keepdims=True)
+        valid = ln[:, 0] > 1e-12
+        n_unit = np.zeros_like(n_vec)
+        n_unit[valid] = n_vec[valid] / ln[valid]
+        dists = n_unit @ pm.T - np.einsum("ij,ij->i", n_unit, pm[f_arr[:, 0]])[:, None]
+        for u_idx in used:
+            dists[:, u_idx] = -1.0
+        dists[~valid, :] = -1.0
+        f_idx, p_idx = np.unravel_index(int(np.argmax(dists)), dists.shape)
+        if dists[f_idx, p_idx] <= eps:
+            break
+        used.add(int(p_idx))
+        vis_mask = valid & (
+            np.einsum("ij,ij->i", n_unit, pm[p_idx][None, :] - pm[f_arr[:, 0]]) > 1e-9
+        )
+        if not np.any(vis_mask):
+            continue
+        keep = [faces[i] for i in range(len(faces)) if not vis_mask[i]]
+        vis_edges: set[tuple[int, int]] = set()
+        for i in np.nonzero(vis_mask)[0]:
+            a, b, c = faces[i]
+            vis_edges.add((a, b))
+            vis_edges.add((b, c))
+            vis_edges.add((c, a))
+        for ue, ve in vis_edges:
+            if (ve, ue) not in vis_edges:
+                na = np.cross(pm[ve] - pm[ue], pm[p_idx] - pm[ue])
+                if float(na @ (pm[ue] - center)) < 0.0:
+                    keep.append((ve, ue, int(p_idx)))
+                else:
+                    keep.append((ue, ve, int(p_idx)))
+        faces = keep
+
+    f_arr = np.asarray(faces, dtype=np.int32)
+    if f_arr.size == 0:
+        return None
+    vol = float(
+        np.sum(
+            np.abs(
+                np.einsum(
+                    "ij,ij->i",
+                    pm[f_arr[:, 0]] - center,
+                    np.cross(pm[f_arr[:, 1]] - center, pm[f_arr[:, 2]] - center),
+                )
+            )
+        )
+        / 6.0
+    )
+    used_verts = np.unique(f_arr)
+    ext = pm[used_verts].max(axis=0) - pm[used_verts].min(axis=0)
+    if vol < min_vol or float(ext.min()) < min_extent:
+        return None
+    uniq, inv = np.unique(f_arr.reshape(-1), return_inverse=True)
+    return pr[uniq].astype(np.float32), inv.reshape(-1, 3).astype(np.int32)
+
+
+def _usd_max_convex_hulls(stage, geom_name: str, default: int) -> int:
+    if stage is None or not geom_name or not geom_name.startswith("/"):
+        return default
+    try:
+        from pxr import UsdPhysics
+    except Exception:
+        return default
+    prim = stage.GetPrimAtPath(geom_name)
+    while prim and prim.IsValid():
+        attr = prim.GetAttribute("physxConvexDecompositionCollision:maxConvexHulls")
+        if attr:
+            try:
+                val = int(attr.Get())
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            break
+        prim = prim.GetParent()
+    return default
+
+
+def cache_coacd_convex_decompositions(
+    world,
+    *,
+    stage=None,
+    threshold: float = 0.1,
+    max_convex_hull: int = 32,
+    cache_dir=None,
+) -> dict[str, int]:
+    """Pre-decompose ``ConvexDecomposition`` meshes once and cache simplified hull OBJs.
+
+    Uses per-mesh USD ``maxConvexHulls`` (falling back to ``max_convex_hull``),
+    simplifies each decomposed cluster to its 3D extreme-point Quickhull, drops
+    sub-threshold degenerate shards that cause MotrixSim ``VolumeTooSmall``
+    warnings, and caches the resulting multi-object OBJs for fast ``world.build()``.
+    """
+    import hashlib
+    import os
+    import shutil
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    import motrixsim as mx
+    import motrixsim.msd as msd
+    import numpy as np
+
+    from fasim_motrix.joints import iter_links
+
+    stats = {"meshes": 0, "geoms": 0, "cache_hits": 0, "cooked": 0}
+    root = Path(cache_dir).expanduser() if cache_dir is not None else _coacd_cache_root()
+    if root is None:
+        return stats
+
+    meshes = dict(world.assets.meshes or {})
+    if not meshes:
+        return stats
+
+    def _iter_geom_lists():
+        yield world.hierarchy.geoms or []
+        for body in world.hierarchy.bodies:
+            for link in iter_links(body.link):
+                yield link.geoms or []
+
+    # Key jobs by (raw_mesh_digest, scale_tag, max_hulls) so scaled/capped hulls isolate cleanly.
+    mesh_job_key: dict[tuple[str, str], str] = {}
+    mesh_digests: dict[str, str] = {}
+    pending_jobs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, int, Path]] = {}
+    cached_paths: dict[str, Path] = {}
+
+    for geoms in _iter_geom_lists():
+        for geom in geoms:
+            if geom.collision_cooking != msd.MeshCollisionCookPolicy.ConvexDecomposition:
+                continue
+            mname = geom.mesh
+            if not mname or mname not in meshes:
+                continue
+            gname = geom.name or ""
+            if (mname, gname) in mesh_job_key:
+                continue
+            asset = meshes[mname]
+            src = getattr(asset, "source", None)
+            if getattr(src, "variant", None) != "buffer":
+                continue
+            md = src.value.get("data") if isinstance(src.value, dict) else None
+            if md is None:
+                continue
+            verts = np.asarray(md.vertices, dtype=np.float32).reshape(-1, 3)
+            tris = np.asarray(md.triangles, dtype=np.int32).reshape(-1, 3)
+            if verts.size == 0 or tris.size == 0:
+                continue
+            digest = hashlib.sha1(verts.tobytes() + tris.tobytes()).hexdigest()[:16]
+            scale = _geom_abs_scale(geom, asset)
+            scale_tag = f"{scale[0]:.4g}_{scale[1]:.4g}_{scale[2]:.4g}"
+            eff_max_hull = _usd_max_convex_hulls(stage, gname, int(max_convex_hull))
+            job_key = f"{digest}_{scale_tag}_m{eff_max_hull}"
+            mesh_job_key[(mname, gname)] = job_key
+            mesh_digests[job_key] = digest
+            if job_key in cached_paths or job_key in pending_jobs:
+                continue
+            cache_file = root / (
+                f"v2_{digest}_s{scale_tag}_t{float(threshold):g}_m{eff_max_hull}.obj"
+            )
+            try:
+                if cache_file.is_file() and cache_file.stat().st_size > 0:
+                    cached_paths[job_key] = cache_file
+                    stats["cache_hits"] += 1
+                    continue
+            except OSError:
+                pass
+            pending_jobs[job_key] = (verts, tris, scale, eff_max_hull, cache_file)
+
+    if not mesh_job_key:
+        return stats
+
+    if pending_jobs:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.detail("coacd", f"cache disabled ({exc})")
+            return stats
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+
+            def _decompose_one(item: tuple[str, tuple[np.ndarray, np.ndarray, np.ndarray, int, Path]]):
+                job_key, (verts, tris, scale, eff_max_hull, cache_file) = item
+                src_obj = tmp_root / f"{job_key}.obj"
+                out_obj = tmp_root / f"{job_key}_convex.obj"
+                lines = [f"v {float(v[0])} {float(v[1])} {float(v[2])}\n" for v in verts]
+                lines.extend(
+                    f"f {int(t[0]) + 1} {int(t[1]) + 1} {int(t[2]) + 1}\n" for t in tris
+                )
+                src_obj.write_text("".join(lines), encoding="utf-8")
+                try:
+                    report = mx.coacd.decompose(
+                        str(src_obj),
+                        threshold=float(threshold),
+                        max_convex_hull=int(eff_max_hull),
+                        output=str(out_obj),
+                    )
+                except Exception:
+                    return job_key, None
+                if not out_obj.is_file() or out_obj.stat().st_size == 0:
+                    return job_key, None
+                if not report.files or report.files[0].fatal_error:
+                    return job_key, None
+                mesh_reports = report.files[0].meshes or []
+                if not mesh_reports or mesh_reports[0].skipped_reason or mesh_reports[0].part_count <= 0:
+                    return job_key, None
+
+                # Parse CoACD object blocks and decimate each hull in metric scale.
+                parts: list[np.ndarray] = []
+                cur_v: list[tuple[float, float, float]] = []
+                for ln in out_obj.read_text(encoding="utf-8").splitlines():
+                    if ln.startswith("o "):
+                        if cur_v:
+                            parts.append(np.asarray(cur_v, dtype=np.float64))
+                            cur_v = []
+                    elif ln.startswith("v "):
+                        _, vx, vy, vz = ln.split()[:4]
+                        cur_v.append((float(vx), float(vy), float(vz)))
+                if cur_v:
+                    parts.append(np.asarray(cur_v, dtype=np.float64))
+
+                decimated_lines: list[str] = []
+                v_base = 1
+                kept = 0
+                for part in parts:
+                    res = _quickhull_decimate_part(part, scale)
+                    if res is None:
+                        continue
+                    v_hull, f_hull = res
+                    decimated_lines.append(f"o part_{kept}\n")
+                    decimated_lines.extend(
+                        f"v {float(vx):.7g} {float(vy):.7g} {float(vz):.7g}\n"
+                        for vx, vy, vz in v_hull
+                    )
+                    decimated_lines.extend(
+                        f"f {int(fa) + v_base} {int(fb) + v_base} {int(fc) + v_base}\n"
+                        for fa, fb, fc in f_hull
+                    )
+                    v_base += len(v_hull)
+                    kept += 1
+                if kept == 0:
+                    return job_key, None
+
+                tmp_target = cache_file.with_suffix(".obj.tmp")
+                try:
+                    tmp_target.write_text("".join(decimated_lines), encoding="utf-8")
+                    os.replace(tmp_target, cache_file)
+                except OSError:
+                    try:
+                        tmp_target.unlink()
+                    except OSError:
+                        pass
+                    return job_key, None
+                return job_key, cache_file
+
+            if len(pending_jobs) == 1:
+                results = [_decompose_one(next(iter(pending_jobs.items())))]
+            else:
+                with ThreadPoolExecutor(max_workers=min(len(pending_jobs), 8)) as pool:
+                    results = list(pool.map(_decompose_one, pending_jobs.items()))
+            for job_key, cache_file in results:
+                if cache_file is not None:
+                    cached_paths[job_key] = cache_file
+                    stats["cooked"] += 1
+            if stats["cooked"] > 0:
+                try:
+                    for legacy in root.glob("v1_*.obj"):
+                        legacy.unlink()
+                except OSError:
+                    pass
+
+    # Register cached multi-object OBJ MeshAssets for jobs that succeeded.
+    acd_mesh_names: dict[tuple[str, str], str] = {}
+    used_digests: set[str] = set()
+    for (mname, gname), job_key in mesh_job_key.items():
+        cache_file = cached_paths.get(job_key)
+        if cache_file is None:
+            continue
+        acd_name = f"{mname}__coacd_{job_key}"
+        if acd_name not in meshes:
+            orig_asset = meshes[mname]
+            asset = msd.MeshAsset()
+            asset.source = msd.MeshSource.path(str(cache_file))
+            asset.transform = orig_asset.transform
+            meshes[acd_name] = asset
+        acd_mesh_names[(mname, gname)] = acd_name
+        used_digests.add(mesh_digests[job_key])
+
+    if not acd_mesh_names:
+        return stats
+
+    def _rewrite_geoms(geoms):
+        out = []
+        changed = False
+        for geom in geoms or []:
+            acd_name = acd_mesh_names.get((geom.mesh or "", geom.name or ""))
+            if (
+                geom.collision_cooking != msd.MeshCollisionCookPolicy.ConvexDecomposition
+                or acd_name is None
+            ):
+                out.append(geom)
+                continue
+            changed = True
+            stats["geoms"] += 1
+            is_collision_only = (geom.visual is None) or (int(geom.visual.group) == 3)
+            if is_collision_only:
+                geom.mesh = acd_name
+                geom.collision_cooking = msd.MeshCollisionCookPolicy.ConvexHull
+                out.append(geom)
+                continue
+
+            # Keep original geom for visuals + inertia; move collision to a hidden sibling.
+            col_g = msd.Geometry()
+            col_g.name = f"{geom.name}__coacd_col"
+            col_g.shape = msd.ShapeType.Mesh
+            col_g.mesh = acd_name
+            col_g.mesh_transform = geom.mesh_transform
+            col_g.position = geom.position
+            col_g.orientation = geom.orientation
+            col_g.collision_cooking = msd.MeshCollisionCookPolicy.ConvexHull
+            col_mask = msd.CollisionMask()
+            col_mask.collide_group = int(geom.collision_mask.collide_group)
+            col_mask.collide_with = int(geom.collision_mask.collide_with)
+            col_g.collision_mask = col_mask
+            col_g.physics_material = geom.physics_material
+            col_g.gap = geom.gap
+            col_g.margin = geom.margin
+            col_g.priority = geom.priority
+            zero_inertial = msd.Inertia()
+            zero_inertial.mass = 0.0
+            col_g.inertial = zero_inertial
+            vis = msd.GeomVisualAttrs()
+            vis.group = 3
+            col_g.visual = vis
+
+            vis_mask = msd.CollisionMask()
+            vis_mask.collide_group = 0
+            vis_mask.collide_with = 0
+            geom.collision_mask = vis_mask
+            geom.collision_cooking = None
+
+            out.append(geom)
+            out.append(col_g)
+        return out, changed
+
+    world.assets.meshes = meshes
+    world_geoms, world_changed = _rewrite_geoms(world.hierarchy.geoms)
+    if world_changed:
+        world.hierarchy.geoms = world_geoms
+    for body in world.hierarchy.bodies:
+        for link in iter_links(body.link):
+            new_geoms, link_changed = _rewrite_geoms(link.geoms)
+            if link_changed:
+                link.geoms = new_geoms
+
+    stats["meshes"] = len(used_digests)
+    if stats["geoms"]:
+        log.detail(
+            "coacd",
+            f"{stats['geoms']} geom(s) / {stats['meshes']} unique mesh(es) "
+            f"(cache-hit={stats['cache_hits']}, cooked={stats['cooked']})",
+        )
+    return stats
+
+
+def suppress_degenerate_collision_meshes(world) -> int:
+    """Clear collision flags/cooking on visual-only or sub-threshold degenerate meshes."""
+    import motrixsim.msd as msd
+    import numpy as np
+
+    from fasim_motrix.joints import iter_links
+
+    meshes = world.assets.meshes or {}
+    suppressed = 0
+
+    def _check(geoms) -> None:
+        nonlocal suppressed
+        for geom in geoms or []:
+            cg = int(geom.collision_mask.collide_group)
+            cw = int(geom.collision_mask.collide_with)
+            if cg == 0 and cw == 0:
+                if geom.collision_cooking is not None:
+                    geom.collision_cooking = None
+                continue
+            if geom.shape != msd.ShapeType.Mesh or not geom.mesh or geom.mesh not in meshes:
+                continue
+            asset = meshes[geom.mesh]
+            src = getattr(asset, "source", None)
+            if getattr(src, "variant", None) != "buffer":
+                continue
+            md = src.value.get("data") if isinstance(src.value, dict) else None
+            if md is None:
+                continue
+            verts = np.asarray(md.vertices, dtype=np.float64).reshape(-1, 3)
+            scale = _geom_abs_scale(geom, asset)
+            if len(verts) < 4 or _quickhull_decimate_part(
+                verts, scale, min_vol=1.5e-7, min_extent=2.0e-4
+            ) is None:
+                vis_mask = msd.CollisionMask()
+                vis_mask.collide_group = 0
+                vis_mask.collide_with = 0
+                geom.collision_mask = vis_mask
+                geom.collision_cooking = None
+                suppressed += 1
+
+    _check(world.hierarchy.geoms)
+    for body in world.hierarchy.bodies:
+        for link in iter_links(body.link):
+            _check(link.geoms)
+    if suppressed:
+        log.debug("collision", f"suppressed {suppressed} sub-threshold collision mesh(es)")
+    return suppressed

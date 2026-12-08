@@ -51,6 +51,8 @@ class FakeBackend:
         self.pose_calls = 0
         self.ee_calls: list[tuple[str, bool]] = []
         self.body_calls: list[tuple[float, float, float, float]] = []
+        self.body_vel_calls: list[tuple] = []
+        self.head_vel_calls: list[tuple] = []
         self.arm_calls: list[tuple] = []
         self.arm_rel_calls: list[tuple] = []
         self.mode_calls: list[str] = []
@@ -73,9 +75,15 @@ class FakeBackend:
         self.joint_calls.append((str(category), [float(p) for p in positions]))
 
     def send_body_relative(
-        self, dx, dy, dz, dyaw=0.0, droll=0.0, dpitch=0.0
+        self, dx, dy, dz, dyaw=0.0, droll=0.0, dpitch=0.0, **kwargs
     ):
         self.body_calls.append((dx, dy, dz, dyaw, droll, dpitch))
+
+    def send_body_velocity(self, linear, angular, **kwargs):
+        self.body_vel_calls.append((linear, angular, kwargs.get("frame")))
+
+    def send_head_velocity(self, linear, angular, **kwargs):
+        self.head_vel_calls.append((linear, angular, kwargs.get("frame")))
 
     def send_cmd_vel(self, *args):
         pass
@@ -247,7 +255,7 @@ def test_head_mode_options_follow_controller_capability():
     ]
 
 
-def test_mobile_base_uses_velocity_only_for_world_frame():
+def test_arm_teleop_uses_velocity_for_all_frames():
     class Input:
         def is_key_pressed(self, key):
             return key == "w"
@@ -258,18 +266,197 @@ def test_mobile_base_uses_velocity_only_for_world_frame():
     panel._render = type("Render", (), {"input": Input()})()
     panel._ui["teleop_options"] = ["Chassis", "Left arm"]
     panel._ui["teleop_target"] = "Left arm"
-    panel._ui["teleop_frame"] = "Base"
     panel._h["teleop_target"] = FakeSelect(["Chassis", "Left arm"], "Left arm")
 
-    panel._poll_teleop()
-    assert backend.arm_rel_calls, "mobile Base must use stamped relative"
-    assert not backend.arm_calls
+    for frame in ("Base", "EE", "World"):
+        panel._ui["teleop_frame"] = frame
+        panel._poll_teleop()
+        side, linear, angular, call_frame = backend.arm_calls[-1]
+        assert side == "left" and linear[0] > 0 and angular == (0.0, 0.0, 0.0)
+        assert call_frame == frame
+    assert backend.arm_rel_calls == []
 
-    panel._ui["teleop_frame"] = "World"
+
+def test_backend_send_arm_velocity_routes_frame_id():
+    from fasim_motrix.ui_ros2_backend import Ros2ControlBackend
+
+    class _FakeHandler:
+        def __init__(self):
+            self.calls = []
+
+        def send_velocity(self, linear, angular, frame_id: str = ""):
+            self.calls.append((linear, angular, frame_id))
+
+    left = _FakeHandler()
+    right = _FakeHandler()
+    iface = type(
+        "FakeIface",
+        (),
+        {"left_arm_handler": left, "right_arm_handler": right},
+    )()
+
+    mobile = Ros2ControlBackend(
+        iface,
+        mobile_base=True,
+        world_frame="world",
+        base_frame="base_footprint",
+        left_ee_frame="left_tcp",
+    )
+    mobile.send_arm_velocity("left", (0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="World")
+    mobile.send_arm_velocity("left", (0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Base")
+    mobile.send_arm_velocity("left", (0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="EE")
+    mobile.send_arm_velocity("left", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert left.calls == [
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), "base_footprint"),
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), "left_tcp"),
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+    ]
+
+    fixed = Ros2ControlBackend(
+        iface,
+        mobile_base=False,
+        world_frame="world",
+        base_frame="base_footprint",
+        right_ee_frame="",
+    )
+    fixed.send_arm_velocity("right", (0.2, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Base")
+    fixed.send_arm_velocity("right", (0.2, 0.0, 0.0), (0.0, 0.0, 0.0), frame="EE")
+    fixed.send_arm_velocity("right", (0.2, 0.0, 0.0), (0.0, 0.0, 0.0), frame="World")
+    assert right.calls == [
+        ((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+        ((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), "right_eef"),
+        ((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), "world"),
+    ]
+
+
+def test_body_and_head_teleop_use_velocity_for_all_frames():
+    class Input:
+        def __init__(self, active=True):
+            self.active = active
+
+        def is_key_pressed(self, key):
+            return self.active and key == "w"
+
+    actions = FakeActions(("HOLD",))
+    panel, backend = _panel(FSM_OCS2, actions)
+    backend.twist_frame = "World"
+    inp = Input(True)
+    panel._render = type("Render", (), {"input": inp})()
+    panel._ui["teleop_options"] = ["Body", "Head"]
+    panel._h["teleop_target"] = FakeSelect(["Body", "Head"], "Body")
+
+    panel._ui["teleop_target"] = "Body"
+    for frame in ("Base", "Body", "World"):
+        panel._ui["teleop_frame"] = frame
+        panel._poll_teleop()
+        linear, angular, call_frame = backend.body_vel_calls[-1]
+        assert linear[0] > 0 and angular == (0.0, 0.0, 0.0)
+        assert call_frame == frame
+    inp.active = False
     panel._poll_teleop()
-    assert backend.arm_calls, "mobile World must use non-stamped twist"
-    side, linear, angular, _ = backend.arm_calls[-1]
-    assert side == "left" and linear[0] > 0
+    assert backend.body_vel_calls[-1] == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), None)
+    assert backend.body_calls == []
+
+    inp.active = True
+    panel._ui["teleop_target"] = "Head"
+    panel._h["teleop_target"].set_value("Head")
+    for frame in ("Base", "Head", "World"):
+        panel._ui["teleop_frame"] = frame
+        panel._poll_teleop()
+        linear, angular, call_frame = backend.head_vel_calls[-1]
+        assert linear[0] > 0 and angular == (0.0, 0.0, 0.0)
+        assert call_frame == frame
+    inp.active = False
+    panel._poll_teleop()
+    assert backend.head_vel_calls[-1] == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), None)
+
+
+def test_backend_send_body_and_head_velocity_routes_frame_id():
+    from fasim_motrix.ui_ros2_backend import Ros2ControlBackend
+
+    class _FakeIface:
+        BODY_MODE_TO_STATE = {"BODY_TRACKING": 2}
+
+        def __init__(self):
+            self.body_target_twist_pub = object()
+            self.head_target_twist_pub = object()
+            self.wbc_state = type("Wbc", (), {"body_state": 2})()
+            self.config = type("Cfg", (), {"head_marker_link_name": "head_link2"})()
+            self.body_calls = []
+            self.head_calls = []
+
+        def send_body_velocity(self, linear, angular, frame_id: str = ""):
+            self.body_calls.append((linear, angular, frame_id))
+
+        def send_head_velocity(self, linear, angular, frame_id: str = ""):
+            self.head_calls.append((linear, angular, frame_id))
+
+    iface = _FakeIface()
+    mobile = Ros2ControlBackend(
+        iface,
+        mobile_base=True,
+        world_frame="world",
+        base_frame="base_footprint",
+        body_frame="body_link3",
+        head_frame="head_link2",
+    )
+    assert mobile.body_teleop_available() is True
+    assert mobile.head_teleop_available() is True
+
+    mobile.send_body_velocity((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="World")
+    mobile.send_body_velocity((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Base")
+    mobile.send_body_velocity((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Body")
+    mobile.send_body_velocity((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert iface.body_calls == [
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), "base_footprint"),
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), "body_link3"),
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+    ]
+
+    mobile.send_head_velocity((0.05, 0.0, 0.0), (0.0, 0.0, 0.0), frame="World")
+    mobile.send_head_velocity((0.05, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Base")
+    mobile.send_head_velocity((0.05, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Head")
+    mobile.send_head_velocity((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert iface.head_calls == [
+        ((0.05, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+        ((0.05, 0.0, 0.0), (0.0, 0.0, 0.0), "base_footprint"),
+        ((0.05, 0.0, 0.0), (0.0, 0.0, 0.0), "head_link2"),
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+    ]
+
+    iface.body_calls.clear()
+    iface.head_calls.clear()
+    fixed = Ros2ControlBackend(
+        iface,
+        mobile_base=False,
+        world_frame="world",
+        base_frame="base_footprint",
+        body_frame="",
+        head_frame="",
+    )
+    fixed.send_body_velocity((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Base")
+    fixed.send_body_velocity((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Body")
+    fixed.send_body_velocity((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), frame="World")
+    assert iface.body_calls == [
+        ((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+        ((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), "base_footprint"),
+        ((0.2, 0.0, 0.0), (0.0, 0.0, 0.0), "world"),
+    ]
+    fixed.send_head_velocity((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Base")
+    fixed.send_head_velocity((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="Head")
+    fixed.send_head_velocity((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), frame="World")
+    assert iface.head_calls == [
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), ""),
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), "head_link2"),
+        ((0.1, 0.0, 0.0), (0.0, 0.0, 0.0), "world"),
+    ]
+
+    iface.body_target_twist_pub = None
+    iface.head_target_twist_pub = None
+    assert fixed.body_teleop_available() is False
+    assert fixed.head_teleop_available() is False
 
 
 def test_arrow_mode_pitch_roll_maps_arrows_to_rotation():
@@ -288,10 +475,11 @@ def test_arrow_mode_pitch_roll_maps_arrows_to_rotation():
 
     panel._poll_teleop()
 
-    side, linear, angular, _ = backend.arm_calls[-1]
+    side, linear, angular, call_frame = backend.arm_calls[-1]
     assert side == "left"
     assert linear == (0.0, 0.0, 0.0)
     assert angular[0] > 0 and angular[1] > 0 and angular[2] == 0
+    assert call_frame == "Base"
     assert backend.arm_rel_calls == []
 
 
@@ -426,3 +614,71 @@ def test_wbc_gizmo_overlay_marks_control_points():
     ui["fsm"] = FSM_HOLD
     overlay.poll(data=None)
     assert len(render.gizmos.axes) == 4  # nothing drawn outside OCS2
+
+
+def test_ros2_control_panel_attach_defers_until_bind_render(monkeypatch):
+    from fasim_motrix.ui_ros2_panels import Ros2ControlPanelAttach
+
+    class ConnectableBackend(FakeBackend):
+        is_connected = True
+        is_wbc = False
+        joint_limits: dict[str, tuple[float, float]] = {}
+
+        def __init__(self):
+            super().__init__()
+            self.closed = False
+
+        def poll(self):
+            pass
+
+        def get_fsm_state(self):
+            return FSM_HOLD
+
+        def wbc_ui_snapshot(self):
+            return None
+
+        def ee_ui_snapshot(self):
+            return {}
+
+        def joint_ui_snapshot(self):
+            return {}
+
+        def teleop_target_options(self):
+            return []
+
+        def close(self):
+            self.closed = True
+
+    fake_backend = ConnectableBackend()
+    monkeypatch.setattr(
+        "fasim_motrix.ui_ros2_panels.Ros2ControlBackend.connect",
+        lambda **kwargs: fake_backend,
+    )
+
+    class FakeRender:
+        def rebuild(self, _frame):
+            pass
+
+        def is_key_pressed(self, _key):
+            return False
+
+    handles = {
+        "fsm_actions": FakeActions(),
+        "teleop_target": FakeActions(),
+    }
+    attach = Ros2ControlPanelAttach(
+        handles=handles,
+        render=None,
+        frames={"wbc": object(), "ee": object(), "teleop": object(), "joint": object()},
+        ui_state={},
+    )
+    attach._thread.join(timeout=2.0)
+    # Without a bound render handle, poll() is a safe no-op.
+    attach.poll()
+    assert attach.panel is None
+
+    attach.bind_render(FakeRender())
+    attach.poll()
+    assert attach.panel is not None
+    attach.close()
+    assert fake_backend.closed is True

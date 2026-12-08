@@ -10,6 +10,7 @@ from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 from fasim_motrix.assets import _mdl_texture_deps, dep_to_cache_url
 from fasim_motrix.materials import (
     convert_gltf_materials,
+    ensure_material_binding_api,
     fix_physics_only_material_bindings,
     normalize_omnisurface_shaders,
 )
@@ -286,3 +287,22 @@ def test_assets_allow_library_mdls_and_extract_mdl_textures(tmp_path: Path) -> N
         "./Textures/T_Plastic_White_A_Albedo.png",
         "./Textures/T_Plastic_White_A_ORM.png",
     ]
+
+
+def test_ensure_material_binding_api_adds_missing_schema_and_is_idempotent() -> None:
+    stage = Usd.Stage.CreateInMemory()
+    mat = UsdShade.Material.Define(stage, "/Looks/Mat")
+    mesh = UsdGeom.Mesh.Define(stage, "/World/TableTop")
+    rel = mesh.GetPrim().CreateRelationship("material:binding", custom=False)
+    rel.SetTargets([mat.GetPath()])
+    phys_mesh = UsdGeom.Mesh.Define(stage, "/World/TableBase")
+    phys_rel = phys_mesh.GetPrim().CreateRelationship("material:binding:physics", custom=False)
+    phys_rel.SetTargets([mat.GetPath()])
+
+    assert not mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
+    assert not phys_mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
+
+    assert ensure_material_binding_api(stage) == 2
+    assert mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
+    assert phys_mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
+    assert ensure_material_binding_api(stage) == 0

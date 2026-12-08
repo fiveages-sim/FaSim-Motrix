@@ -119,6 +119,15 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--camera-resolution",
+        default="",
+        metavar="WxH",
+        help=(
+            "Override sensor camera resolution as WxH (e.g. 640x480). "
+            "Default aligns to USD RenderProduct / aperture."
+        ),
+    )
+    parser.add_argument(
         "--pip-layout",
         choices=("vertical", "horizontal"),
         default="vertical",

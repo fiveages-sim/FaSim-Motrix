@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fasim_motrix import log
 from fasim_motrix.spec import RobotSpec
 
 
@@ -188,7 +189,7 @@ def apply_mimic_equalities(
     )
     for mimic_joint, ref_joint, offset, gearing, source in rows:
         if mimic_joint not in joint_names or ref_joint not in joint_names:
-            print(f"skip mimic ({source}): missing joint {mimic_joint} / {ref_joint}")
+            log.detail("mimic", f"skip ({source}): missing joint {mimic_joint} / {ref_joint}")
             continue
         ej = msd.EqualityJoint()
         ej.name = f"mimic_{mimic_joint.rsplit('/', 1)[-1]}"
@@ -196,7 +197,7 @@ def apply_mimic_equalities(
         ej.joint_a = mimic_joint
         ej.joint_b = ref_joint
         if abs(gearing) < 1e-12:
-            print(f"skip mimic ({source}): zero gearing on {mimic_joint}")
+            log.detail("mimic", f"skip ({source}): zero gearing on {mimic_joint}")
             continue
         # PhysX/Newton: q_child = offset + g * q_ref.
         # Motrix EqualityJoint (empirically) evaluates the polynomial on
@@ -212,10 +213,11 @@ def apply_mimic_equalities(
         ej.spring = spring
         eq_list.append(ej)
         mimic_names.add(mimic_joint)
-        print(
+        log.debug(
+            "mimic",
             f"equality ({source}): {ej.name}  "
             f"{mimic_joint.rsplit('/', 1)[-1]} = {c0:g} + {c1:g} * "
-            f"{ref_joint.rsplit('/', 1)[-1]}"
+            f"{ref_joint.rsplit('/', 1)[-1]}",
         )
 
     world.equality_constraint_set.joints = eq_list

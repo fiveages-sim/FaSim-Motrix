@@ -27,6 +27,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from fasim_motrix import log
 from fasim_motrix.ros2 import host_bash, resolve_ros2_setup
 
 # Galbot Golf / Foxtrot OmniChassis fallback (Physics/physics.usda), used only
@@ -608,6 +609,134 @@ def resolve_wheel_actuators(model, suffixes: tuple[str, ...]):
     return joints, actuators
 
 
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, 15)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def _unlink_silent(path: str) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+@dataclass
+class ChassisHostHandle:
+    """Prestarted ``chassis_bridge_host.py`` subprocess + bound listening socket."""
+
+    sock_path: str = ""
+    err_path: str = ""
+    listen: socket.socket | None = None
+    proc: subprocess.Popen | None = None
+
+    def take(self) -> tuple[str, str, socket.socket, subprocess.Popen]:
+        if self.listen is None or self.proc is None:
+            raise RuntimeError("chassis: prestarted host already consumed or closed")
+        out = (self.sock_path, self.err_path, self.listen, self.proc)
+        self.sock_path = ""
+        self.err_path = ""
+        self.listen = None
+        self.proc = None
+        return out
+
+    def close(self) -> None:
+        if self.listen is not None:
+            try:
+                self.listen.close()
+            except OSError:
+                pass
+            self.listen = None
+        _stop_proc(self.proc)
+        self.proc = None
+        _unlink_silent(self.sock_path)
+        self.sock_path = ""
+        _unlink_silent(self.err_path)
+        self.err_path = ""
+
+
+def prestart_chassis_host(
+    config: ChassisConfig,
+    *,
+    setup_bash: Path | None = None,
+    namespace: str = "",
+) -> ChassisHostHandle:
+    """Bind Unix socket and spawn ``chassis_bridge_host.py`` in the background."""
+    resolved_setup = setup_bash or resolve_ros2_setup("")
+    ns = (namespace or "").strip().strip("/")
+    fd, path = tempfile.mkstemp(prefix="fasim_chassis_", suffix=".sock")
+    os.close(fd)
+    os.unlink(path)
+    err_path = path + ".err"
+    listen: socket.socket | None = None
+    proc: subprocess.Popen | None = None
+    try:
+        listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listen.bind(path)
+        listen.listen(1)
+        listen.settimeout(15.0)
+
+        host_py = Path(__file__).resolve().with_name("chassis_bridge_host.py")
+        args = [
+            "/usr/bin/python3",
+            str(host_py),
+            "--socket",
+            path,
+            "--world-frame",
+            config.world_frame,
+            "--odom-frame",
+            config.odom_frame,
+            "--base-frame",
+            config.base_frame,
+            "--cmd-vel-topic",
+            config.cmd_vel_topic,
+            "--odom-topic",
+            config.odom_topic,
+        ]
+        if ns:
+            args.extend(["--namespace", ns])
+        args.extend(["--ros-args", "-p", "use_sim_time:=true"])
+        inner = "exec " + subprocess.list2cmdline(args)
+        cmd = host_bash(resolved_setup, inner)
+        err_f = open(err_path, "w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        finally:
+            err_f.close()
+        return ChassisHostHandle(
+            sock_path=path,
+            err_path=err_path,
+            listen=listen,
+            proc=proc,
+        )
+    except BaseException:
+        if listen is not None:
+            try:
+                listen.close()
+            except OSError:
+                pass
+        _stop_proc(proc)
+        _unlink_silent(path)
+        _unlink_silent(err_path)
+        raise
+
+
 class ChassisBridge:
     """Sim-side chassis: cmd_vel → drive + stream footprint pose to the ROS host."""
 
@@ -620,7 +749,43 @@ class ChassisBridge:
         setup_bash: Path | None = None,
         namespace: str = "",
         usd_path: Path | str | None = None,
+        log_summary: bool = True,
+        prestarted_host: ChassisHostHandle | None = None,
     ):
+        self._sock_path = ""
+        self._err_path = ""
+        self._listen: socket.socket | None = None
+        self._conn: socket.socket | None = None
+        self._proc: subprocess.Popen | None = None
+        if prestarted_host is not None:
+            self._sock_path, self._err_path, self._listen, self._proc = (
+                prestarted_host.take()
+            )
+        try:
+            self._init_bridge(
+                model,
+                data,
+                config,
+                setup_bash=setup_bash,
+                namespace=namespace,
+                usd_path=usd_path,
+                log_summary=log_summary,
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _init_bridge(
+        self,
+        model,
+        data,
+        config: ChassisConfig,
+        *,
+        setup_bash: Path | None = None,
+        namespace: str = "",
+        usd_path: Path | str | None = None,
+        log_summary: bool = True,
+    ) -> None:
         if config.mecanum and config.mecanum_from_usd and usd_path is not None:
             wheels = read_isaac_mecanum_wheels_from_usd(usd_path)
             if wheels:
@@ -637,6 +802,7 @@ class ChassisBridge:
                     f"in {usd_path}; using YAML/defaults"
                 )
         self.config = config
+        self._log_summary = bool(log_summary)
         self.model = model
         self.data = data
         self.namespace = (namespace or "").strip().strip("/")
@@ -692,10 +858,6 @@ class ChassisBridge:
         self._cmd_filt = np.zeros(3, dtype=np.float64)
         self._cmd_slew = np.zeros(3, dtype=np.float64)
         self._last_sim_t: float | None = None
-        self._sock_path = ""
-        self._listen: socket.socket | None = None
-        self._conn: socket.socket | None = None
-        self._proc: subprocess.Popen | None = None
         self._buf = bytearray()
         self._setup_bash = setup_bash or resolve_ros2_setup("")
         self._wheel_geometry = self._build_wheel_geometry()
@@ -703,54 +865,21 @@ class ChassisBridge:
         self._start_host()
 
     def _start_host(self) -> None:
-        fd, path = tempfile.mkstemp(prefix="fasim_chassis_", suffix=".sock")
-        os.close(fd)
-        os.unlink(path)
-        self._sock_path = path
-        self._listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._listen.bind(path)
-        self._listen.listen(1)
-        self._listen.settimeout(15.0)
-
-        host_py = Path(__file__).resolve().with_name("chassis_bridge_host.py")
-        ns = self.namespace
-        args = [
-            "/usr/bin/python3",
-            str(host_py),
-            "--socket",
-            path,
-            "--world-frame",
-            self.config.world_frame,
-            "--odom-frame",
-            self.config.odom_frame,
-            "--base-frame",
-            self.config.base_frame,
-            "--cmd-vel-topic",
-            self.config.cmd_vel_topic,
-            "--odom-topic",
-            self.config.odom_topic,
-        ]
-        if ns:
-            args.extend(["--namespace", ns])
-        args.extend(["--ros-args", "-p", "use_sim_time:=true"])
-        err_path = path + ".err"
-        inner = "exec " + subprocess.list2cmdline(args)
-        cmd = host_bash(self._setup_bash, inner)
-        err_f = open(err_path, "w", encoding="utf-8")
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=err_f,
-            start_new_session=True,
-        )
-        err_f.close()
+        if self._listen is None or self._proc is None:
+            handle = prestart_chassis_host(
+                self.config,
+                setup_bash=self._setup_bash,
+                namespace=self.namespace,
+            )
+            self._sock_path, self._err_path, self._listen, self._proc = handle.take()
+        err_path = self._err_path
         try:
             self._conn, _ = self._listen.accept()
             self._conn.setblocking(False)
         except (socket.timeout, TimeoutError) as exc:
             err = ""
             try:
-                err = Path(err_path).read_text(encoding="utf-8", errors="replace")
+                err = Path(err_path).read_text(encoding="utf-8", errors="replace") if err_path else ""
             except OSError:
                 pass
             self.close()
@@ -764,10 +893,8 @@ class ChassisBridge:
                 except OSError:
                     pass
                 self._listen = None
-            try:
-                os.unlink(err_path)
-            except OSError:
-                pass
+            _unlink_silent(self._err_path)
+            self._err_path = ""
         if self.config.mecanum:
             mode = "mecanum"
         elif self.config.swerve:
@@ -778,13 +905,14 @@ class ChassisBridge:
             mode = "virtual_omni"
         else:
             mode = "tf_only"
-        print(
-            f"chassis: bridge up mode={mode} base_link={self.base_link.name} "
-            f"wheels={len(self._wheel_joints)} → TF "
+        self.summary = (
+            f"{mode} ({len(self._wheel_joints)} wheels, {self.base_link.name} -> "
             f"{self.config.world_frame}/{self.config.odom_frame}/"
-            f"{self.config.base_frame} cmd_vel={self.config.cmd_vel_topic} "
-            f"pid={self._proc.pid if self._proc else '?'}"
+            f"{self.config.base_frame}, cmd_vel={self.config.cmd_vel_topic}, "
+            f"pid={self._proc.pid if self._proc else '?'})"
         )
+        if self._log_summary:
+            log.detail("chassis", self.summary)
 
     def _read_cmds(self) -> None:
         if self._conn is None:
@@ -1127,23 +1255,10 @@ class ChassisBridge:
             except OSError:
                 pass
             self._listen = None
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                os.killpg(self._proc.pid, 15)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    self._proc.terminate()
-                except Exception:
-                    pass
-            try:
-                self._proc.wait(timeout=2.0)
-            except Exception:
-                pass
+        _stop_proc(self._proc)
         self._proc = None
-        if self._sock_path:
-            try:
-                os.unlink(self._sock_path)
-            except OSError:
-                pass
-            self._sock_path = ""
+        _unlink_silent(self._sock_path)
+        self._sock_path = ""
+        _unlink_silent(self._err_path)
+        self._err_path = ""
         time.sleep(0.05)

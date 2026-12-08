@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fasim_motrix import log
+
 
 def read_usd_physics_hz(usd_path: Path, *, stage=None) -> float | None:
     """Return authored PhysicsScene steps/s, or None if unset.
@@ -49,5 +51,5 @@ def apply_usd_physics_timestep(model, usd_path: Path, *, stage=None) -> float | 
         return None
     dt = 1.0 / hz
     model.options.timestep = dt
-    print(f"physics: timestep <- Isaac {hz:g} Hz (dt={dt:g})")
+    log.detail("physics", f"timestep <- Isaac {hz:g} Hz (dt={dt:g})")
     return hz

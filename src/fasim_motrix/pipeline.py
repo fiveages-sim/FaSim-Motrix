@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import asdict
 from pathlib import Path
 
+from fasim_motrix import log
 from fasim_motrix.assets import mount_fasim_cloud_assets
 from fasim_motrix.collisions import (
     bake_prop_collision_meshes,
@@ -22,12 +26,14 @@ from fasim_motrix.collisions import (
     bake_rigid_link_scales,
     bake_mesh_local_scales,
     bake_nonrigid_collision_meshes,
+    cache_coacd_convex_decompositions,
     simplify_small_convex_decomposition,
     apply_usd_collision_groups,
     fix_unsupported_mesh_collisions,
     fix_zero_erp_contacts,
     hide_wheel_collision_geoms,
     mark_wheel_collisions_as_guide,
+    suppress_degenerate_collision_meshes,
     suppress_fixed_joint_collisions,
     suppress_link_collisions,
 )
@@ -42,6 +48,7 @@ from fasim_motrix.joints import (
     remount_non_rigid_joint_bodies,
 )
 from fasim_motrix.materials import (
+    ensure_material_binding_api,
     fix_physics_only_material_bindings,
     bake_material_input_connections,
     convert_gltf_materials,
@@ -56,7 +63,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 63
+_PREPARE_CACHE_VERSION = 66
 
 
 def _prepared_cache_root() -> Path | None:
@@ -66,6 +73,62 @@ def _prepared_cache_root() -> Path | None:
     if raw:
         return Path(raw).expanduser()
     return Path.home() / ".cache" / "motrixsim" / "fasim_prepared"
+
+
+def _local_usd_dependency_fingerprints(usd_path: Path) -> list[list]:
+    """Return sorted [path, mtime_ns, size] fingerprints for local sublayers/refs/payloads."""
+    try:
+        from pxr import Sdf
+    except Exception:
+        return []
+
+    root = usd_path.resolve()
+    queue: list[Path] = [root]
+    seen: set[Path] = set()
+    deps: list[list] = []
+
+    while queue:
+        cur = queue.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        try:
+            layer = Sdf.Layer.FindOrOpen(str(cur))
+        except Exception:
+            continue
+        if layer is None:
+            continue
+
+        def _enqueue(raw_asset: object) -> None:
+            raw = str(raw_asset or "").strip()
+            if not raw or "://" in raw or raw.startswith(("http:", "https:", "omniverse:")):
+                return
+            try:
+                candidate = (cur.parent / raw).resolve()
+                if candidate != root and candidate not in seen and candidate.is_file():
+                    st = candidate.stat()
+                    deps.append([str(candidate), st.st_mtime_ns, st.st_size])
+                    queue.append(candidate)
+            except OSError:
+                return
+
+        for sub in layer.subLayerPaths:
+            _enqueue(sub)
+
+        try:
+            stack = [layer.pseudoRoot]
+            while stack:
+                spec = stack.pop()
+                for ref in spec.referenceList.GetAddedOrExplicitItems():
+                    _enqueue(ref.assetPath)
+                for payload in spec.payloadList.GetAddedOrExplicitItems():
+                    _enqueue(payload.assetPath)
+                stack.extend(spec.nameChildren.values())
+        except Exception:
+            continue
+
+    deps.sort(key=lambda item: item[0])
+    return deps
 
 
 def _prepared_cache_key(
@@ -82,6 +145,7 @@ def _prepared_cache_key(
         "usd": str(usd_path.resolve()),
         "mtime_ns": stat.st_mtime_ns,
         "size": stat.st_size,
+        "deps": _local_usd_dependency_fingerprints(usd_path),
         "variants": dict(sorted(variants.items())),
         "env_mode": bool(env_mode),
         "direct": bool(direct),
@@ -99,7 +163,7 @@ def _prepared_cache_lookup(usd_path: Path, key: str) -> Path | None:
     root = _prepared_cache_root()
     if root is None:
         return None
-    candidate = root / f"{usd_path.stem}_{key}_prepared.usda"
+    candidate = root / f"{usd_path.stem}_{key}_prepared.usdc"
     try:
         if candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
@@ -116,12 +180,12 @@ def _prepared_cache_store(usd_path: Path, key: str, prepared: Path) -> Path | No
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        print(f"prepared: cache disabled ({exc})")
+        log.detail("prepare", f"cache disabled ({exc})")
         return None
-    target = root / f"{usd_path.stem}_{key}_prepared.usda"
+    target = root / f"{usd_path.stem}_{key}_prepared.usdc"
     if target.is_file():
         return target
-    tmp = target.with_suffix(".usda.tmp")
+    tmp = target.with_suffix(".usdc.tmp")
     try:
         try:
             os.link(prepared, tmp)
@@ -129,21 +193,23 @@ def _prepared_cache_store(usd_path: Path, key: str, prepared: Path) -> Path | No
             shutil.copyfile(prepared, tmp)
         os.replace(tmp, target)
     except OSError as exc:
-        print(f"prepared: cache write failed ({exc})")
+        log.detail("prepare", f"cache write failed ({exc})")
         try:
             tmp.unlink()
         except OSError:
             pass
         return None
-    # Keep the current + one previous build per source scene.
+    # Keep the current + one previous build per source scene; prune legacy .usda caches.
     try:
         siblings = sorted(
-            root.glob(f"{usd_path.stem}_*_prepared.usda"),
+            root.glob(f"{usd_path.stem}_*_prepared.usdc"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
         for old in siblings[2:]:
             old.unlink()
+        for legacy in root.glob(f"{usd_path.stem}_*_prepared.usda"):
+            legacy.unlink()
     except OSError:
         pass
     return target
@@ -193,6 +259,7 @@ def prepare_usd(
     # Bottle visual scaling is handled separately; baking its dynamic collision
     # currently destabilizes the first step.
     baked_collisions = 0  # table collisions are already authored as box/convexDecomposition
+    ensure_material_binding_api(flat)
     fixed_materials = fix_physics_only_material_bindings(flat)
     # Original bottle transform already has net unit scale; do not replace its
     # visual with a second scaled copy.
@@ -219,19 +286,89 @@ def prepare_usd(
         else {"planes_disabled": 0, "uv_retiled": 0, "emission_disabled": 0, "lights_fixed": 0}
     )
 
-    out = overlay_path.with_name(f"{overlay_path.stem}_prepared.usda")
+    out = overlay_path.with_name(f"{overlay_path.stem}_prepared.usdc")
     flat.GetRootLayer().Export(str(out))
-    print(
-        f"prepared: remount={remounted} uninstance={uninstanced} "
+    dt = time.perf_counter() - t0
+    log.detail(
+        "prepare",
+        f"{out.name} in {dt:.1f}s "
+        f"(remount={remounted}, uninstance={uninstanced}, colliders={colliders})",
+    )
+    log.debug(
+        "prepare",
+        f"remount={remounted} uninstance={uninstanced} "
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
+        f"omnisurface={omnisurface} fixed_materials={fixed_materials} "
+        f"baked_mesh_scales={baked_mesh_scales} baked_link_scales={baked_link_scales} "
+        f"baked_kinematic_scale={baked_kinematic_scale} baked_collisions={baked_collisions} "
         f"fixed_collision={fixed_collisions} link_collision={link_collisions} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
         f"fail={cloud['failed']}) wheel_pad={wheel_pad} tiny_acd={tiny_acd} colliders={colliders} wheel_guide={wheel_guide} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
-        f"emission={ground['emission_disabled']}, lights={ground['lights_fixed']}) "
-        f"in {time.perf_counter() - t0:.1f}s -> {out}"
+        f"emission={ground['emission_disabled']}, lights={ground['lights_fixed']}) -> {out}",
     )
     return out
+
+
+_UNSUPPORTED_USD_TOTAL_RE = re.compile(r"unsupported USD features ignored:\s*total=(\d+)")
+
+
+@contextlib.contextmanager
+def _capture_msd_warnings():
+    """Intercept raw ``WARNING:root:...`` chatter from ``msd.from_file``."""
+    records: list[tuple[int, str]] = []
+
+    class _RootFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if record.levelno >= logging.WARNING:
+                records.append((record.levelno, record.getMessage()))
+                return False
+            return True
+
+    root_logger = logging.getLogger()
+    flt = _RootFilter()
+    root_logger.addFilter(flt)
+    try:
+        yield
+    finally:
+        root_logger.removeFilter(flt)
+        if not records:
+            return
+        if log.is_debug():
+            for _lvl, msg in records:
+                for line in msg.splitlines():
+                    if line.strip():
+                        log.detail("usd-warn", line)
+            return
+
+        non_rigid = 0
+        combine_mode = 0
+        unsupported_total = 0
+        for lvl, msg in records:
+            if lvl >= logging.ERROR:
+                log.detail("usd-warn", msg)
+            elif "ignoring non-rigid USD Link transform" in msg:
+                non_rigid += 1
+            elif "CombineMode is authored but ignored" in msg:
+                combine_mode += 1
+            elif "unsupported USD features ignored: total=" in msg:
+                match = _UNSUPPORTED_USD_TOTAL_RE.search(msg)
+                unsupported_total += int(match.group(1)) if match else 1
+            else:
+                log.detail("usd-warn", msg)
+
+        parts: list[str] = []
+        if unsupported_total:
+            parts.append(f"{unsupported_total} unsupported features")
+        if non_rigid:
+            parts.append(f"{non_rigid} non-rigid transforms")
+        if combine_mode:
+            parts.append(f"{combine_mode} combine modes")
+        if parts:
+            log.detail(
+                "usd-import",
+                f"ignored {', '.join(parts)} (FASIM_MOTRIX_DEBUG=1 for details)",
+            )
 
 
 def build_model(
@@ -240,6 +377,7 @@ def build_model(
     spec: RobotSpec | None = None,
     convert_mimic: bool | None = None,
     physics_usd: Path | None = None,
+    camera_resolution: tuple[int, int] | None = None,
     timings: dict[str, float] | None = None,
 ):
     """Load USD through MSD, fix ground, optionally attach mimic equalities.
@@ -254,7 +392,8 @@ def build_model(
     do_mimic = spec.convert_mimic if convert_mimic is None else convert_mimic
 
     t0 = time.perf_counter()
-    world = msd.from_file(str(usd_path))
+    with _capture_msd_warnings():
+        world = msd.from_file(str(usd_path))
     if spec.disable_self_collision_links:
         from fasim_motrix.joints import iter_links
 
@@ -266,7 +405,7 @@ def build_model(
                     link.disable_self_collision = True
                     changed += 1
         if changed:
-            print(f"collision: disable_self_collision on {changed} link(s)")
+            log.detail("collision", f"disable_self_collision on {changed} link(s)")
     if spec.wheel_velocity_joints:
         converted = 0
         for actuator in world.actuators:
@@ -278,9 +417,10 @@ def build_model(
             actuator.actuator_type = msd.ActuatorType.velocity(float(spec.wheel_velocity_gain))
             converted += 1
         if converted:
-            print(
-                f"actuator: {converted} drive wheel(s) -> velocity servo "
-                f"(gain={spec.wheel_velocity_gain:g}): {list(spec.wheel_velocity_joints)}"
+            log.detail(
+                "actuator",
+                f"{converted} drive wheel(s) -> velocity servo "
+                f"(gain={spec.wheel_velocity_gain:g}): {list(spec.wheel_velocity_joints)}",
             )
     if timings is not None:
         timings["load"] = timings.get("load", 0.0) + time.perf_counter() - t0
@@ -298,13 +438,21 @@ def build_model(
         # Keeps near_view≈0.01 and ignores scene bounds so close-up system /
         # scene cameras do not swallow robot meshes.
         world.visual.disable_near_clip = True
-        print("visual: disable_near_clip=True (avoid close-up mesh clipping)")
+        log.detail("visual", "disable_near_clip=True (avoid close-up mesh clipping)")
     if scene_needs_infinite_ground(usd_path, stage=stage):
         add_collision_only_ground(world, z=0.0)
     if spec.prepare.hide_wheel_collision_visuals:
         hide_wheel_collision_geoms(world)
+    cache_coacd_convex_decompositions(world, stage=stage)
+    suppress_degenerate_collision_meshes(world)
     if spec.prepare.import_usd_cameras:
-        attach_usd_cameras(world, usd_path, stage=stage)
+        attach_usd_cameras(
+            world,
+            usd_path,
+            source_usd=physics_usd,
+            resolution=camera_resolution,
+            stage=stage,
+        )
 
     n_mimic = 0
     if do_mimic:
@@ -319,19 +467,20 @@ def build_model(
     if timings is not None:
         timings["build"] = timings.get("build", 0.0) + time.perf_counter() - build_t0
     if n_mimic:
-        print(f"mimic equalities: {n_mimic} (actuators now {model.num_actuators})")
+        log.detail("mimic", f"{n_mimic} equalities (actuators now {model.num_actuators})")
     # Prefer the prepared stage; fall back to the original Isaac USD when the
     # overlay failed to compose root /PhysicsScene.
-    if (
-        apply_usd_physics_timestep(model, usd_path, stage=stage) is None
-        and physics_usd is not None
-    ):
-        apply_usd_physics_timestep(model, physics_usd)
+    usd_hz = apply_usd_physics_timestep(model, usd_path, stage=stage)
+    if usd_hz is None and physics_usd is not None:
+        usd_hz = apply_usd_physics_timestep(model, physics_usd)
     if spec.physics_hz:
         hz = float(spec.physics_hz)
         dt = 1.0 / hz
-        if abs(1.0 / float(model.options.timestep) - hz) > 1e-6:
-            print(f"physics: timestep <- profile {hz:g} Hz (dt={dt:g})")
+        # ``model.options.timestep`` is stored as float32, so ``1 / 0.005f32``
+        # differs from 200.0 by ~4.5e-6; compare with 1e-3 Hz tolerance.
+        current_hz = usd_hz if usd_hz is not None else 1.0 / float(model.options.timestep)
+        if abs(current_hz - hz) > 1e-3:
+            log.detail("physics", f"timestep <- profile {hz:g} Hz (dt={dt:g})")
             model.options.timestep = dt
     return model
 
@@ -344,6 +493,7 @@ def load_prepared(
     env_mode: bool = False,
     direct: bool = False,
     convert_mimic: bool | None = None,
+    camera_resolution: tuple[int, int] | None = None,
     timings: dict[str, float] | None = None,
 ):
     """Overlay → prepare → build convenience used by demos.
@@ -365,6 +515,7 @@ def load_prepared(
             spec=spec,
             convert_mimic=False,
             physics_usd=usd_path,
+            camera_resolution=camera_resolution,
             timings=timings,
         )
         timings["prepare"] = 0.0
@@ -406,7 +557,8 @@ def load_prepared(
 
     cached = _prepared_cache_lookup(usd_path, key)
     if cached is not None:
-        print(f"prepared: cache hit -> {cached}")
+        log.detail("usd", f"{usd_path.name} (prepared cache hit)")
+        log.debug("cache", str(cached))
         timings["prepare"] = 0.0
         timings["cache_hit"] = 1.0
         load_path = cached
@@ -421,7 +573,7 @@ def load_prepared(
                 robot_prim_name=spec.robot_prim_name,
                 env_mode=env_mode,
             )
-        print(f"overlay: {load_path}")
+        log.debug("overlay", str(load_path))
         load_path = prepare_usd(load_path, options=spec.prepare)
         timings["prepare"] = time.perf_counter() - t0
         timings["cache_hit"] = 0.0
@@ -437,6 +589,7 @@ def load_prepared(
             spec=spec,
             convert_mimic=mimic,
             physics_usd=usd_path,
+            camera_resolution=camera_resolution,
             timings=timings,
         ),
         Path(load_path),

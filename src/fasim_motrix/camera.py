@@ -9,13 +9,13 @@ from pathlib import Path
 def read_isaac_perspective_camera(
     usd_path: Path,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
-    """Read Isaac Perspective eye/target from layer ``customLayerData``."""
-    from pxr import Usd
+    """Read Isaac Perspective eye/target from root layer ``customLayerData``."""
+    from pxr import Sdf
 
-    stage = Usd.Stage.Open(str(usd_path))
-    if stage is None:
+    layer = Sdf.Layer.FindOrOpen(str(usd_path))
+    if layer is None:
         return None
-    data = stage.GetRootLayer().customLayerData or {}
+    data = layer.customLayerData or {}
     persp = (data.get("cameraSettings") or {}).get("Perspective") or {}
     position = persp.get("position")
     target = persp.get("target")
