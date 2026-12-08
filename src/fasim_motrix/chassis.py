@@ -27,6 +27,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from fasim_motrix import log
 from fasim_motrix.ros2 import host_bash, resolve_ros2_setup
 
 # Galbot Golf / Foxtrot OmniChassis fallback (Physics/physics.usda), used only
@@ -71,16 +72,22 @@ class ChassisConfig:
 
     enabled: bool = False
     base_link_suffix: str = "Chassis/base_link"
+    # Optional wheel-IK frame; Isaac DifferentialController targets base_link
+    # while ROS odometry publishes base_footprint.
+    drive_link_suffix: str = ""
     world_frame: str = "world"
     odom_frame: str = "odom"
     base_frame: str = "base_footprint"
     # base_link → base_footprint in the base frame (Isaac ROS_Odometry).
     footprint_offset_xyz: tuple[float, float, float] = (0.0, 0.0, -0.028166)
+    # base_link -> base_footprint fixed rotation (roll, pitch, yaw degrees).
+    footprint_offset_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0)
     cmd_vel_topic: str = "cmd_vel"
     odom_topic: str = "odom"
     # Drive: mecanum > differential > virtual_omni.
     mecanum: bool = False
     differential: bool = False
+    swerve: bool = False
     virtual_omni: bool = True
     # Prefer isaacmecanumwheel:* from prepared USD when True (Isaac OmniGraph path).
     mecanum_from_usd: bool = True
@@ -94,6 +101,9 @@ class ChassisConfig:
     # (USD only authors force drives; velocity servos are needed for turning).
     wheel_velocity_gain: float = 50.0
     wheel_side_signs: tuple[float, float] = (1.0, 1.0)
+    # Use joint axes/link positions in the selected base frame (AIDAL 90°).
+    differential_axis_aware: bool = False
+    caster_steer_frictionloss: float = 0.0
     max_linear_speed: float = 0.5
     max_angular_speed: float = 0.5
     max_wheel_speed: float = 25.0  # rad/s
@@ -107,6 +117,18 @@ class ChassisConfig:
     wheel_yaws_deg: tuple[float, ...] = _GALBOT_WHEEL_YAWS_DEG
     mecanum_angles_deg: tuple[float, ...] = _GALBOT_MECANUM_ANGLES_DEG
     wheel_joint_suffixes: tuple[str, ...] = _GALBOT_WHEEL_JOINT_SUFFIXES
+    steer_joint_suffixes: tuple[str, ...] = ()
+    swerve_wheel_positions: tuple[tuple[float, float], ...] = ()
+    swerve_linear_gain: float = 14.28
+    swerve_angular_gain: float = 1.04
+    swerve_flip_velocity_scale: float = 0.35
+    swerve_steer_rate: float = 2.0  # rad/s steering slew limit
+    swerve_wheel_accel: float = 8.0  # rad/s^2 wheel-speed slew
+    swerve_steer_limit_deg: float = 90.0
+    swerve_max_steer_deg: float = 150.0
+    swerve_steer_blend: bool = True
+    swerve_auto_center: bool = True
+    swerve_center_rate: float = 2.0  # rad/s when cmd_vel is zero
     wheel_axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
     up_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
     # Optional motor torque assist on top of set_dof_vel (usually leave 0).
@@ -141,12 +163,13 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
 
     mecanum = bool(raw.get("mecanum", False))
     differential = bool(raw.get("differential", False))
+    swerve = bool(raw.get("swerve", False))
     # If a wheel drive mode is requested and virtual_omni not explicitly set,
     # prefer wheels; virtual_omni stays the fallback.
     if "virtual_omni" in raw:
         virtual_omni = bool(raw.get("virtual_omni"))
     else:
-        virtual_omni = not (mecanum or differential)
+        virtual_omni = not (mecanum or differential or swerve)
 
     wheel_radius = float(raw.get("wheel_radius", _GALBOT_WHEEL_RADIUS))
     if "wheel_radii" in raw and raw.get("wheel_radii"):
@@ -162,9 +185,12 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         odom_frame=str(raw.get("odom_frame") or "odom"),
         base_frame=str(raw.get("base_frame") or "base_footprint"),
         footprint_offset_xyz=(float(offset[0]), float(offset[1]), float(offset[2])),
+        footprint_offset_rpy=_vec3("footprint_offset_rpy", (0.0, 0.0, 0.0)),
         cmd_vel_topic=str(raw.get("cmd_vel_topic") or "cmd_vel"),
         odom_topic=str(raw.get("odom_topic") or "odom"),
         mecanum=mecanum,
+        differential=differential,
+        swerve=swerve,
         virtual_omni=virtual_omni,
         mecanum_from_usd=bool(raw.get("mecanum_from_usd", True)),
         max_linear_speed=float(raw.get("max_linear_speed", 0.5)),
@@ -182,15 +208,37 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         wheel_joint_suffixes=tuple(
             str(s) for s in (raw.get("wheel_joint_suffixes") or _GALBOT_WHEEL_JOINT_SUFFIXES)
         ),
+        steer_joint_suffixes=tuple(
+            str(s) for s in (raw.get("steer_joint_suffixes") or ())
+        ),
+        swerve_wheel_positions=tuple(
+            (float(p[0]), float(p[1]))
+            for p in (raw.get("swerve_wheel_positions") or ())
+        ),
+        swerve_linear_gain=float(raw.get("swerve_linear_gain", 14.28)),
+        swerve_angular_gain=float(raw.get("swerve_angular_gain", 1.04)),
+        swerve_flip_velocity_scale=float(
+            raw.get("swerve_flip_velocity_scale", 0.35)
+        ),
+        swerve_steer_rate=float(raw.get("swerve_steer_rate", 2.0)),
+        swerve_wheel_accel=float(raw.get("swerve_wheel_accel", 8.0)),
+        swerve_steer_limit_deg=float(raw.get("swerve_steer_limit_deg", 90.0)),
+        swerve_max_steer_deg=float(raw.get("swerve_max_steer_deg", 150.0)),
+        swerve_steer_blend=bool(raw.get("swerve_steer_blend", True)),
+        swerve_auto_center=bool(raw.get("swerve_auto_center", True)),
+        swerve_center_rate=float(raw.get("swerve_center_rate", 2.0)),
         wheel_axis=_vec3("wheel_axis", (1.0, 0.0, 0.0)),
         up_axis=_vec3("up_axis", (0.0, 0.0, 1.0)),
         wheel_vel_kp=float(raw.get("wheel_vel_kp", 0.0)),
-        differential=differential,
         wheel_separation=float(raw.get("wheel_separation", 0.4)),
         wheel_cmd_sign=float(raw.get("wheel_cmd_sign", 1.0)),
         wheel_side_signs=(
             float((raw.get("wheel_side_signs") or [1.0, 1.0])[0]),
             float((raw.get("wheel_side_signs") or [1.0, 1.0])[1]),
+        ),
+        differential_axis_aware=bool(raw.get("differential_axis_aware", False)),
+        caster_steer_frictionloss=float(
+            raw.get("caster_steer_frictionloss", 0.0)
         ),
         wheel_velocity_gain=float(raw.get("wheel_velocity_gain", 50.0)),
     )
@@ -379,6 +427,20 @@ def _slew(current: float, target: float, max_delta: float) -> float:
     return current + math.copysign(max_delta, err)
 
 
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = (float(x) for x in a)
+    bx, by, bz, bw = (float(x) for x in b)
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ],
+        dtype=np.float64,
+    )
+
+
 def _quat_rotate(q_xyzw: np.ndarray, v: np.ndarray) -> np.ndarray:
     x, y, z, w = [float(c) for c in q_xyzw]
     qv = np.array([x, y, z], dtype=np.float64)
@@ -392,14 +454,32 @@ def _yaw_from_quat_xyzw(q_xyzw: np.ndarray) -> float:
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
+def _quat_from_rpy_deg(rpy: tuple[float, float, float]) -> np.ndarray:
+    r, p, y = (math.radians(float(v)) for v in rpy)
+    cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
+    cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
+    cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
+    return np.array(
+        [
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+            cr * cp * cy + sr * sp * sy,
+        ],
+        dtype=np.float64,
+    )
+
+
 def footprint_pose_from_base(
     base_xyz: np.ndarray,
     base_quat_xyzw: np.ndarray,
     offset_xyz: tuple[float, float, float],
+    offset_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> tuple[np.ndarray, np.ndarray]:
     offset = np.asarray(offset_xyz, dtype=np.float64)
     pos = np.asarray(base_xyz, dtype=np.float64) + _quat_rotate(base_quat_xyzw, offset)
-    return pos, np.asarray(base_quat_xyzw, dtype=np.float64)
+    q = _quat_mul(base_quat_xyzw, _quat_from_rpy_deg(offset_rpy))
+    return pos, q
 
 
 def build_mecanum_jacobian(
@@ -488,6 +568,17 @@ def resolve_floating_base(model, base_link):
     return None
 
 
+def resolve_joints(model, suffixes: tuple[str, ...]):
+    names = list(model.joint_names)
+    out = []
+    for suffix in suffixes:
+        hits = [n for n in names if n.endswith(suffix) or n.endswith("/" + suffix)]
+        if len(hits) != 1:
+            raise RuntimeError(f"chassis: expected one joint for {suffix!r}, got {hits}")
+        out.append(model.get_joint(hits[0]))
+    return out
+
+
 def resolve_wheel_actuators(model, suffixes: tuple[str, ...]):
     joint_names = list(model.joint_names)
     actuator_names = list(model.actuator_names)
@@ -518,6 +609,134 @@ def resolve_wheel_actuators(model, suffixes: tuple[str, ...]):
     return joints, actuators
 
 
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, 15)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def _unlink_silent(path: str) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+@dataclass
+class ChassisHostHandle:
+    """Prestarted ``chassis_bridge_host.py`` subprocess + bound listening socket."""
+
+    sock_path: str = ""
+    err_path: str = ""
+    listen: socket.socket | None = None
+    proc: subprocess.Popen | None = None
+
+    def take(self) -> tuple[str, str, socket.socket, subprocess.Popen]:
+        if self.listen is None or self.proc is None:
+            raise RuntimeError("chassis: prestarted host already consumed or closed")
+        out = (self.sock_path, self.err_path, self.listen, self.proc)
+        self.sock_path = ""
+        self.err_path = ""
+        self.listen = None
+        self.proc = None
+        return out
+
+    def close(self) -> None:
+        if self.listen is not None:
+            try:
+                self.listen.close()
+            except OSError:
+                pass
+            self.listen = None
+        _stop_proc(self.proc)
+        self.proc = None
+        _unlink_silent(self.sock_path)
+        self.sock_path = ""
+        _unlink_silent(self.err_path)
+        self.err_path = ""
+
+
+def prestart_chassis_host(
+    config: ChassisConfig,
+    *,
+    setup_bash: Path | None = None,
+    namespace: str = "",
+) -> ChassisHostHandle:
+    """Bind Unix socket and spawn ``chassis_bridge_host.py`` in the background."""
+    resolved_setup = setup_bash or resolve_ros2_setup("")
+    ns = (namespace or "").strip().strip("/")
+    fd, path = tempfile.mkstemp(prefix="fasim_chassis_", suffix=".sock")
+    os.close(fd)
+    os.unlink(path)
+    err_path = path + ".err"
+    listen: socket.socket | None = None
+    proc: subprocess.Popen | None = None
+    try:
+        listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listen.bind(path)
+        listen.listen(1)
+        listen.settimeout(15.0)
+
+        host_py = Path(__file__).resolve().with_name("chassis_bridge_host.py")
+        args = [
+            "/usr/bin/python3",
+            str(host_py),
+            "--socket",
+            path,
+            "--world-frame",
+            config.world_frame,
+            "--odom-frame",
+            config.odom_frame,
+            "--base-frame",
+            config.base_frame,
+            "--cmd-vel-topic",
+            config.cmd_vel_topic,
+            "--odom-topic",
+            config.odom_topic,
+        ]
+        if ns:
+            args.extend(["--namespace", ns])
+        args.extend(["--ros-args", "-p", "use_sim_time:=true"])
+        inner = "exec " + subprocess.list2cmdline(args)
+        cmd = host_bash(resolved_setup, inner)
+        err_f = open(err_path, "w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        finally:
+            err_f.close()
+        return ChassisHostHandle(
+            sock_path=path,
+            err_path=err_path,
+            listen=listen,
+            proc=proc,
+        )
+    except BaseException:
+        if listen is not None:
+            try:
+                listen.close()
+            except OSError:
+                pass
+        _stop_proc(proc)
+        _unlink_silent(path)
+        _unlink_silent(err_path)
+        raise
+
+
 class ChassisBridge:
     """Sim-side chassis: cmd_vel → drive + stream footprint pose to the ROS host."""
 
@@ -530,7 +749,43 @@ class ChassisBridge:
         setup_bash: Path | None = None,
         namespace: str = "",
         usd_path: Path | str | None = None,
+        log_summary: bool = True,
+        prestarted_host: ChassisHostHandle | None = None,
     ):
+        self._sock_path = ""
+        self._err_path = ""
+        self._listen: socket.socket | None = None
+        self._conn: socket.socket | None = None
+        self._proc: subprocess.Popen | None = None
+        if prestarted_host is not None:
+            self._sock_path, self._err_path, self._listen, self._proc = (
+                prestarted_host.take()
+            )
+        try:
+            self._init_bridge(
+                model,
+                data,
+                config,
+                setup_bash=setup_bash,
+                namespace=namespace,
+                usd_path=usd_path,
+                log_summary=log_summary,
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _init_bridge(
+        self,
+        model,
+        data,
+        config: ChassisConfig,
+        *,
+        setup_bash: Path | None = None,
+        namespace: str = "",
+        usd_path: Path | str | None = None,
+        log_summary: bool = True,
+    ) -> None:
         if config.mecanum and config.mecanum_from_usd and usd_path is not None:
             wheels = read_isaac_mecanum_wheels_from_usd(usd_path)
             if wheels:
@@ -547,21 +802,47 @@ class ChassisBridge:
                     f"in {usd_path}; using YAML/defaults"
                 )
         self.config = config
+        self._log_summary = bool(log_summary)
         self.model = model
         self.data = data
         self.namespace = (namespace or "").strip().strip("/")
         self.base_link = resolve_base_link(model, config.base_link_suffix)
+        self.drive_link = (
+            resolve_base_link(model, config.drive_link_suffix)
+            if config.drive_link_suffix
+            else self.base_link
+        )
         self.floating_base = resolve_floating_base(model, self.base_link)
         if config.virtual_omni and self.floating_base is None:
             raise RuntimeError("chassis: virtual_omni requested but no FloatingBase found")
         self._wheel_joints = []
         self._wheel_actuators = []
+        self._steer_joints = []
+        self._steer_actuators = []
+        self._swerve_wheels = []
+        self._swerve_prev_pos = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_prev_vel = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_prev_cmd_vel = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_has_prev = False
         self._mecanum_J: np.ndarray | None = None
         if config.differential:
             self._wheel_joints, self._wheel_actuators = resolve_wheel_actuators(
                 model, config.wheel_joint_suffixes
             )
-        if config.mecanum:
+        if config.swerve:
+            self._wheel_joints, self._wheel_actuators = resolve_wheel_actuators(
+                model, config.wheel_joint_suffixes
+            )
+            self._steer_joints, self._steer_actuators = resolve_wheel_actuators(
+                model, config.steer_joint_suffixes
+            )
+            if len(self._steer_joints) != len(self._wheel_joints):
+                raise RuntimeError(
+                    "chassis: swerve needs one steer joint per wheel: "
+                    f"{len(self._steer_joints)} vs {len(self._wheel_joints)}"
+                )
+            self._swerve_wheels = self._build_swerve_wheels()
+        elif config.mecanum:
             self._wheel_joints, self._wheel_actuators = resolve_wheel_actuators(
                 model, config.wheel_joint_suffixes
             )
@@ -577,63 +858,28 @@ class ChassisBridge:
         self._cmd_filt = np.zeros(3, dtype=np.float64)
         self._cmd_slew = np.zeros(3, dtype=np.float64)
         self._last_sim_t: float | None = None
-        self._sock_path = ""
-        self._listen: socket.socket | None = None
-        self._conn: socket.socket | None = None
-        self._proc: subprocess.Popen | None = None
         self._buf = bytearray()
         self._setup_bash = setup_bash or resolve_ros2_setup("")
+        self._wheel_geometry = self._build_wheel_geometry()
+        self._apply_caster_damping()
         self._start_host()
 
     def _start_host(self) -> None:
-        fd, path = tempfile.mkstemp(prefix="fasim_chassis_", suffix=".sock")
-        os.close(fd)
-        os.unlink(path)
-        self._sock_path = path
-        self._listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._listen.bind(path)
-        self._listen.listen(1)
-        self._listen.settimeout(15.0)
-
-        host_py = Path(__file__).resolve().with_name("chassis_bridge_host.py")
-        ns = self.namespace
-        args = [
-            "/usr/bin/python3",
-            str(host_py),
-            "--socket",
-            path,
-            "--world-frame",
-            self.config.world_frame,
-            "--odom-frame",
-            self.config.odom_frame,
-            "--base-frame",
-            self.config.base_frame,
-            "--cmd-vel-topic",
-            self.config.cmd_vel_topic,
-            "--odom-topic",
-            self.config.odom_topic,
-        ]
-        if ns:
-            args.extend(["--namespace", ns])
-        args.extend(["--ros-args", "-p", "use_sim_time:=true"])
-        err_path = path + ".err"
-        inner = "exec " + subprocess.list2cmdline(args)
-        cmd = host_bash(self._setup_bash, inner)
-        err_f = open(err_path, "w", encoding="utf-8")
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=err_f,
-            start_new_session=True,
-        )
-        err_f.close()
+        if self._listen is None or self._proc is None:
+            handle = prestart_chassis_host(
+                self.config,
+                setup_bash=self._setup_bash,
+                namespace=self.namespace,
+            )
+            self._sock_path, self._err_path, self._listen, self._proc = handle.take()
+        err_path = self._err_path
         try:
             self._conn, _ = self._listen.accept()
             self._conn.setblocking(False)
         except (socket.timeout, TimeoutError) as exc:
             err = ""
             try:
-                err = Path(err_path).read_text(encoding="utf-8", errors="replace")
+                err = Path(err_path).read_text(encoding="utf-8", errors="replace") if err_path else ""
             except OSError:
                 pass
             self.close()
@@ -647,25 +893,26 @@ class ChassisBridge:
                 except OSError:
                     pass
                 self._listen = None
-            try:
-                os.unlink(err_path)
-            except OSError:
-                pass
+            _unlink_silent(self._err_path)
+            self._err_path = ""
         if self.config.mecanum:
             mode = "mecanum"
+        elif self.config.swerve:
+            mode = "swerve"
         elif self.config.differential:
             mode = "differential"
         elif self.config.virtual_omni:
             mode = "virtual_omni"
         else:
             mode = "tf_only"
-        print(
-            f"chassis: bridge up mode={mode} base_link={self.base_link.name} "
-            f"wheels={len(self._wheel_joints)} → TF "
+        self.summary = (
+            f"{mode} ({len(self._wheel_joints)} wheels, {self.base_link.name} -> "
             f"{self.config.world_frame}/{self.config.odom_frame}/"
-            f"{self.config.base_frame} cmd_vel={self.config.cmd_vel_topic} "
-            f"pid={self._proc.pid if self._proc else '?'}"
+            f"{self.config.base_frame}, cmd_vel={self.config.cmd_vel_topic}, "
+            f"pid={self._proc.pid if self._proc else '?'})"
         )
+        if self._log_summary:
+            log.detail("chassis", self.summary)
 
     def _read_cmds(self) -> None:
         if self._conn is None:
@@ -714,6 +961,155 @@ class ChassisBridge:
         except OSError as exc:
             print(f"chassis: socket send failed: {exc}")
 
+    def _build_wheel_geometry(self):
+        if not self._wheel_joints or not self.config.differential_axis_aware:
+            return None
+        try:
+            base_pose = np.asarray(self.base_link.get_pose(self.data), dtype=np.float64).reshape(-1)
+            drive_pose = np.asarray(self.drive_link.get_pose(self.data), dtype=np.float64).reshape(-1)
+            bq = base_pose[3:7]
+            dq = drive_pose[3:7]
+            inv_b = np.array([-bq[0], -bq[1], -bq[2], bq[3]], dtype=np.float64)
+            self._drive_from_base_q = _quat_mul(
+                np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64), bq
+            )
+            inv_d = np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64)
+            up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            geo = []
+            for joint in self._wheel_joints:
+                link = joint.link
+                pose = np.asarray(link.get_pose(self.data), dtype=np.float64).reshape(-1)
+                axis = np.asarray(joint.axis, dtype=np.float64).reshape(-1)
+                axis_world = _quat_rotate(pose[3:7], axis)
+                axis_base = _quat_rotate(inv_d, axis_world)
+                d = np.cross(axis_base, up)
+                norm = float(np.linalg.norm(d))
+                if norm < 1e-9:
+                    return None
+                d /= norm
+                r = _quat_rotate(inv_d, pose[:3] - drive_pose[:3])
+                geo.append((d, r))
+            return geo
+        except Exception as exc:
+            print(f"chassis: axis-aware wheel geometry unavailable: {exc}")
+            return None
+
+    def _build_swerve_wheels(self):
+        drive_pose = np.asarray(self.drive_link.get_pose(self.data), dtype=np.float64).reshape(-1)
+        dq = drive_pose[3:7]
+        inv_d = np.array([-dq[0], -dq[1], -dq[2], dq[3]], dtype=np.float64)
+        configured = list(self.config.swerve_wheel_positions)
+        out = []
+        for i, (steer, wheel, actuator) in enumerate(
+            zip(self._steer_joints, self._wheel_joints, self._wheel_actuators)
+        ):
+            if i < len(configured):
+                r = np.array([configured[i][0], configured[i][1], 0.0])
+            else:
+                pose = np.asarray(wheel.link.get_pose(self.data), dtype=np.float64).reshape(-1)
+                r = _quat_rotate(inv_d, pose[:3] - drive_pose[:3])
+            out.append((r, steer, wheel, actuator))
+        return out
+
+    @staticmethod
+    def _wrap_pi(angle: float) -> float:
+        return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _apply_swerve(self, dt: float) -> None:
+        """Isaac ROS_Steering_Controller kinematics (4WS4WD)."""
+        vx = float(self._cmd_slew[0])
+        vy = float(self._cmd_slew[1])
+        omega_cmd = float(self._cmd_slew[2])
+        omega = omega_cmd * float(self.config.swerve_angular_gain)
+        flip = max(0.0, min(1.0, float(self.config.swerve_flip_velocity_scale)))
+        pos = [0.0, 0.0, 0.0, 0.0]
+        vel = [0.0, 0.0, 0.0, 0.0]
+        for i, (r, steer, wheel, actuator) in enumerate(self._swerve_wheels):
+            x_i, y_i = float(r[0]), float(r[1])
+            vxi = vx - omega * y_i
+            vyi = vy + omega * x_i
+            angle = math.atan2(vyi, vxi)
+            speed = math.hypot(vxi, vyi)
+            if speed < 1e-6:
+                pos[i] = self._swerve_prev_pos[i] if self._swerve_has_prev else 0.0
+                vel[i] = 0.0
+                continue
+            a = self._wrap_pi(angle)
+            b = self._wrap_pi(angle + math.pi)
+            ref = self._swerve_prev_pos[i] if self._swerve_has_prev else 0.0
+            da = abs(self._wrap_pi(a - ref))
+            db = abs(self._wrap_pi(b - ref))
+            if db <= da:
+                pos[i], vel[i] = b, -speed
+            else:
+                pos[i], vel[i] = a, speed
+            # Never park a wheel near +/-180 deg: the Linkhou steering
+            # linkage locks there.  (angle-180, -v) is the same motion and
+            # keeps the wheel in the usable range.
+            max_abs = math.radians(max(0.0, float(self.config.swerve_max_steer_deg)))
+            if abs(pos[i]) > max_abs:
+                pos[i] = self._wrap_pi(pos[i] + math.pi)
+                vel[i] = -vel[i]
+            if (
+                self._swerve_has_prev
+                and abs(self._swerve_prev_vel[i]) > 1e-6
+                and abs(vel[i]) > 1e-6
+                and self._swerve_prev_vel[i] * vel[i] < 0
+                and flip < 1.0
+            ):
+                vel[i] *= flip
+        gain = float(self.config.swerve_linear_gain)
+        centering = math.hypot(vx, vy) < 1e-4 and abs(omega_cmd) < 1e-4
+        if centering:
+            vel = [0.0, 0.0, 0.0, 0.0]
+            if self.config.swerve_auto_center:
+                pos = [0.0, 0.0, 0.0, 0.0]
+            else:
+                pos = list(self._swerve_prev_pos) if self._swerve_has_prev else [0.0] * 4
+        if centering and self.config.swerve_auto_center:
+            # Vehicle is stopped: returning the steering to zero cannot scrub
+            # the tires, so let the position actuator center immediately.
+            max_step = 0.0
+        else:
+            max_step = max(0.0, float(self.config.swerve_steer_rate)) * max(
+                1e-4, float(dt)
+            )
+        for i, (_, steer, wheel, actuator) in enumerate(self._swerve_wheels):
+            steer_act = self._steer_actuators[i]
+            current = float(
+                np.asarray(steer.get_dof_pos(self.data), dtype=np.float64).reshape(-1)[0]
+            )
+            delta = self._wrap_pi(pos[i] - current)
+            if max_step > 0.0:
+                delta = max(-max_step, min(max_step, delta))
+            steer_act.set_ctrl(self.data, current + delta)
+            target = vel[i] * gain
+            max_dv = max(0.0, float(self.config.swerve_wheel_accel)) * max(
+                1e-4, float(dt)
+            )
+            prev_cmd = self._swerve_prev_cmd_vel[i]
+            if max_dv > 0.0:
+                target = prev_cmd + max(-max_dv, min(max_dv, target - prev_cmd))
+            actuator.set_ctrl(self.data, target)
+            self._swerve_prev_cmd_vel[i] = target
+        self._swerve_prev_pos = pos
+        self._swerve_prev_vel = vel
+        self._swerve_has_prev = True
+
+    def _apply_caster_damping(self) -> None:
+        val = float(self.config.caster_steer_frictionloss)
+        if val <= 0:
+            return
+        for name in self.model.joint_names:
+            short = name.rsplit("/", 1)[-1]
+            if "caster" not in short or "steer" not in short:
+                continue
+            try:
+                joint = self.model.get_joint(name)
+                joint.set_frictionloss_override(self.data, [val])
+            except Exception:
+                pass
+
     def apply_and_publish(self, sim_t: float) -> None:
         self._read_cmds()
         dt = 0.01
@@ -723,6 +1119,8 @@ class ChassisBridge:
         self._filter_and_slew_cmd(dt)
         if self.config.mecanum and self._mecanum_J is not None:
             self._apply_mecanum()
+        elif self.config.swerve:
+            self._apply_swerve(dt)
         elif self.config.differential:
             self._apply_differential()
         elif self.config.virtual_omni:
@@ -730,7 +1128,10 @@ class ChassisBridge:
 
         pose = np.asarray(self.base_link.get_pose(self.data), dtype=np.float64)
         foot_xyz, foot_q = footprint_pose_from_base(
-            pose[:3], pose[3:7], self.config.footprint_offset_xyz
+            pose[:3],
+            pose[3:7],
+            self.config.footprint_offset_xyz,
+            self.config.footprint_offset_rpy,
         )
         lin = np.asarray(self.base_link.get_linear_velocity(self.data), dtype=np.float64)
         ang = np.asarray(self.base_link.get_angular_velocity(self.data), dtype=np.float64)
@@ -755,15 +1156,28 @@ class ChassisBridge:
         if radius <= 1e-9:
             radius = 0.1
         half = float(self.config.wheel_separation) * 0.5
-        vx, wz = float(self._cmd_slew[0]), float(self._cmd_slew[2])
-        v_left = vx - wz * half
-        v_right = vx + wz * half
+        vx, vy, wz = (float(x) for x in self._cmd_slew[:3])
+        if getattr(self, "_drive_from_base_q", None) is not None:
+            v_drive = _quat_rotate(
+                self._drive_from_base_q, np.array([vx, vy, 0.0], dtype=np.float64)
+            )
+            vx, vy = float(v_drive[0]), float(v_drive[1])
         sign = float(self.config.wheel_cmd_sign)
         side = self.config.wheel_side_signs
-        targets = [
-            sign * float(side[0]) * v_left / radius,
-            sign * float(side[1]) * v_right / radius,
-        ]
+        if self._wheel_geometry is not None:
+            targets = []
+            for i, (d, r) in enumerate(self._wheel_geometry):
+                v_cx = vx - wz * float(r[1])
+                v_cy = vy + wz * float(r[0])
+                w_des = (v_cx * float(d[0]) + v_cy * float(d[1])) / radius
+                targets.append(sign * float(side[i]) * w_des)
+        else:
+            v_left = vx - wz * half
+            v_right = vx + wz * half
+            targets = [
+                sign * float(side[0]) * v_left / radius,
+                sign * float(side[1]) * v_right / radius,
+            ]
         lim = abs(float(self.config.max_wheel_speed))
         kp = float(self.config.wheel_vel_kp)
         for w_des, joint, actuator in zip(targets, self._wheel_joints, self._wheel_actuators):
@@ -841,23 +1255,10 @@ class ChassisBridge:
             except OSError:
                 pass
             self._listen = None
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                os.killpg(self._proc.pid, 15)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    self._proc.terminate()
-                except Exception:
-                    pass
-            try:
-                self._proc.wait(timeout=2.0)
-            except Exception:
-                pass
+        _stop_proc(self._proc)
         self._proc = None
-        if self._sock_path:
-            try:
-                os.unlink(self._sock_path)
-            except OSError:
-                pass
-            self._sock_path = ""
+        _unlink_silent(self._sock_path)
+        self._sock_path = ""
+        _unlink_silent(self._err_path)
+        self._err_path = ""
         time.sleep(0.05)

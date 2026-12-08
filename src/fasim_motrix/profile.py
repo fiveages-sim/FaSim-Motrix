@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fasim_motrix.chassis import ChassisConfig, chassis_config_from_dict
-from fasim_motrix.spec import RobotSpec
+from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 
 @dataclass
@@ -27,6 +27,7 @@ class Ros2Profile:
     enable_gripper: bool | str = "auto"
     default_joints: list[str] = field(default_factory=list)
     gripper_joint: str = "gripper_joint"
+    info_file: str = ""
 
 
 @dataclass
@@ -50,7 +51,14 @@ class RobotProfile:
     # Default PiP camera order for this robot.
     pip_cameras: list[str] = field(default_factory=list)
     physics_hz: float | None = None
-    mimic_gearing_sign: float | None = None
+    # Named initial joint positions (e.g. waist lift height) applied at startup.
+    initial_joint_positions: dict[str, float] = field(default_factory=dict)
+    wheel_collision_pad: float = 0.0
+    sdf_approximation: str = "convexDecomposition"
+    simplify_small_convex_decomposition: float = 0.0
+    disable_self_collision_links: tuple[str, ...] = ()
+    suppress_fixed_collisions: bool = False
+    suppress_link_collisions: tuple[str, ...] = ()
     mimic_spring_stiffness: float | None = None
     mimic_spring_damping: float | None = None
     ros2: Ros2Profile = field(default_factory=Ros2Profile)
@@ -70,15 +78,20 @@ class RobotProfile:
             variant_defaults=dict(self.variant_defaults),
             variant_env_overrides=dict(self.variant_env_overrides),
             physics_hz=self.physics_hz,
+            prepare=PrepareOptions(
+                wheel_collision_pad=self.wheel_collision_pad,
+                sdf_approximation=self.sdf_approximation,
+                suppress_fixed_collisions=self.suppress_fixed_collisions,
+                suppress_link_collisions=tuple(self.suppress_link_collisions),
+                simplify_small_convex_decomposition=self.simplify_small_convex_decomposition,
+            ),
             wheel_velocity_joints=(
                 tuple(self.chassis.wheel_joint_suffixes)
-                if self.chassis.differential
+                if (self.chassis.differential or self.chassis.swerve)
                 else ()
             ),
             wheel_velocity_gain=float(self.chassis.wheel_velocity_gain),
-            **({
-                "mimic_gearing_sign": self.mimic_gearing_sign,
-            } if self.mimic_gearing_sign is not None else {}),
+            disable_self_collision_links=tuple(self.disable_self_collision_links),
             **({
                 "mimic_spring_stiffness": self.mimic_spring_stiffness,
             } if self.mimic_spring_stiffness is not None else {}),
@@ -104,6 +117,7 @@ def _parse_ros2(raw: dict[str, Any] | None) -> Ros2Profile:
         enable_gripper=enable,
         default_joints=[str(j) for j in (raw.get("default_joints") or [])],
         gripper_joint=str(raw.get("gripper_joint") or "gripper_joint"),
+        info_file=str(raw.get("info_file") or ""),
     )
 
 
@@ -143,7 +157,40 @@ def profile_from_dict(data: dict[str, Any], *, source_path: Path | None = None) 
         },
         pip_cameras=[str(v) for v in (data.get("pip_cameras") or [])],
         physics_hz=(float(data["physics_hz"]) if data.get("physics_hz") is not None else None),
-        mimic_gearing_sign=_opt_float(data, "mimic", "gearing_sign"),
+        initial_joint_positions={
+            str(k): float(v)
+            for k, v in (data.get("initial_joint_positions") or {}).items()
+        },
+        wheel_collision_pad=float(
+            (data.get("prepare") or {}).get("wheel_collision_pad") or 0.0
+        ),
+        sdf_approximation=str(
+            (data.get("prepare") or {}).get("sdf_approximation")
+            or "convexDecomposition"
+        ),
+        simplify_small_convex_decomposition=float(
+            (data.get("prepare") or {}).get(
+                "simplify_small_convex_decomposition"
+            )
+            or 0.0
+        ),
+        disable_self_collision_links=tuple(
+            str(v)
+            for v in (
+                (data.get("prepare") or {}).get("disable_self_collision_links")
+                or data.get("disable_self_collision_links")
+                or []
+            )
+        ),
+        suppress_fixed_collisions=bool(
+            (data.get("prepare") or {}).get("suppress_fixed_collisions", False)
+        ),
+        suppress_link_collisions=tuple(
+            str(v)
+            for v in (
+                (data.get("prepare") or {}).get("suppress_link_collisions") or []
+            )
+        ),
         mimic_spring_stiffness=_opt_float(data, "mimic", "spring_stiffness"),
         mimic_spring_damping=_opt_float(data, "mimic", "spring_damping"),
         ros2=_parse_ros2(data.get("ros2")),

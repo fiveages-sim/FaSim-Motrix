@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fasim_motrix import log
 from fasim_motrix.spec import RobotSpec
 
 
@@ -122,6 +123,27 @@ def collect_mimic_rows(
         if path in seen:
             continue
 
+        # Prefer Newton mimic coefficients: FaSim assets author both Newton and
+        # PhysX schemas with deliberately opposite signs (e.g. Galbot fingers,
+        # Zerith jaw), and the Newton values match Motrix's joint-coordinate
+        # convention without a sign flip.
+        ref_rel = prim.GetRelationship("newton:mimicJoint")
+        refs = ref_rel.GetTargets() if ref_rel else []
+        if refs:
+            enabled_attr = prim.GetAttribute("newton:mimicEnabled")
+            if enabled_attr is None or enabled_attr.Get() is not False:
+                coef1_attr = prim.GetAttribute("newton:mimicCoef1")
+                coef0_attr = prim.GetAttribute("newton:mimicCoef0")
+                offset = float(coef0_attr.Get() or 0.0) if coef0_attr is not None else 0.0
+                gearing = (
+                    float(coef1_attr.Get())
+                    if coef1_attr is not None and coef1_attr.Get() is not None
+                    else 1.0
+                )
+                rows.append((path, str(refs[0]), offset, gearing, "newton"))
+                seen.add(path)
+                continue
+
         physx_row = None
         for attr in prim.GetAttributes():
             match = axis_re.fullmatch(attr.GetName())
@@ -139,21 +161,6 @@ def collect_mimic_rows(
         if physx_row is not None:
             rows.append(physx_row)
             seen.add(path)
-            continue
-
-        ref_rel = prim.GetRelationship("newton:mimicJoint")
-        refs = ref_rel.GetTargets() if ref_rel else []
-        if not refs:
-            continue
-        enabled_attr = prim.GetAttribute("newton:mimicEnabled")
-        if enabled_attr is not None and enabled_attr.Get() is False:
-            continue
-        coef1_attr = prim.GetAttribute("newton:mimicCoef1")
-        coef0_attr = prim.GetAttribute("newton:mimicCoef0")
-        offset = float(coef0_attr.Get() or 0.0) if coef0_attr is not None else 0.0
-        gearing = float(coef1_attr.Get()) if coef1_attr is not None and coef1_attr.Get() is not None else 1.0
-        rows.append((path, str(refs[0]), offset, gearing, "newton"))
-        seen.add(path)
 
     return rows
 
@@ -182,7 +189,7 @@ def apply_mimic_equalities(
     )
     for mimic_joint, ref_joint, offset, gearing, source in rows:
         if mimic_joint not in joint_names or ref_joint not in joint_names:
-            print(f"skip mimic ({source}): missing joint {mimic_joint} / {ref_joint}")
+            log.detail("mimic", f"skip ({source}): missing joint {mimic_joint} / {ref_joint}")
             continue
         ej = msd.EqualityJoint()
         ej.name = f"mimic_{mimic_joint.rsplit('/', 1)[-1]}"
@@ -190,20 +197,27 @@ def apply_mimic_equalities(
         ej.joint_a = mimic_joint
         ej.joint_b = ref_joint
         if abs(gearing) < 1e-12:
-            print(f"skip mimic ({source}): zero gearing on {mimic_joint}")
+            log.detail("mimic", f"skip ({source}): zero gearing on {mimic_joint}")
             continue
-        # PhysX/Newton: q_child = offset + g * q_ref
-        # Motrix EqualityJoint: q_b = c0 + c1 * q_a with a=child, b=ref.
-        c1 = float(spec.mimic_gearing_sign) / gearing
-        c0 = -offset / gearing
+        # PhysX/Newton: q_child = offset + g * q_ref.
+        # Motrix EqualityJoint (empirically) evaluates the polynomial on
+        # joint_b and applies it to joint_a: q_child = c0 + c1 * q_ref.
+        # FaSim gripper assets author negative gearing to mean "same visual
+        # direction" while Motrix keeps the joint-coordinate sign, so negative
+        # gearing needs the coordinate flip to move mimic links with the main
+        # joint (AG2F90, Galbot, ...). Positive gearing keeps the authored sign.
+        flip = -1.0 if (source.startswith("physx") and gearing < 0.0) else 1.0
+        c1 = flip * gearing
+        c0 = flip * offset
         ej.polycoeff = [c0, c1, 0.0, 0.0, 0.0]
         ej.spring = spring
         eq_list.append(ej)
         mimic_names.add(mimic_joint)
-        print(
+        log.debug(
+            "mimic",
             f"equality ({source}): {ej.name}  "
             f"{mimic_joint.rsplit('/', 1)[-1]} = {c0:g} + {c1:g} * "
-            f"{ref_joint.rsplit('/', 1)[-1]}"
+            f"{ref_joint.rsplit('/', 1)[-1]}",
         )
 
     world.equality_constraint_set.joints = eq_list
@@ -215,3 +229,25 @@ def apply_mimic_equalities(
         ]
     return len(mimic_names)
 
+
+
+def apply_wheel_collision_pad(stage, pad: float) -> int:
+    """Grow drive-wheel collision cylinders by ``pad`` (Motrix-only contact fix)."""
+    from pxr import UsdGeom, UsdPhysics
+
+    if not pad:
+        return 0
+    changed = 0
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Cylinder) or not prim.HasAPI(UsdPhysics.CollisionAPI):
+            continue
+        path = str(prim.GetPath())
+        if "wheel_link" not in path or "caster" in path:
+            continue
+        attr = prim.GetAttribute("radius")
+        radius = attr.Get() if attr else None
+        if radius is None:
+            continue
+        attr.Set(float(radius) + float(pad))
+        changed += 1
+    return changed

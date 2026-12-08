@@ -28,6 +28,37 @@ variant_choices:
 physics_hz: 200
 ros2:
   robot: gento_luna
-  mode: demo
+  mode: full_body
   namespace: ""
   enable_gripper: false
+
+chassis:
+  enabled: true
+  swerve: true
+  differential: false
+  virtual_omni: false
+  base_link_suffix: "Linkhou_S2/base_footprint"
+  drive_link_suffix: "Linkhou_S2/base_footprint"
+  base_frame: base_footprint
+  footprint_offset_xyz: [0.0, 0.0, 0.0]
+  cmd_vel_topic: cmd_vel
+  odom_topic: odom
+  steer_joint_suffixes: [fl_steer_joint, rl_steer_joint, rr_steer_joint, fr_steer_joint]
+  wheel_joint_suffixes: [fl_wheel_joint, rl_wheel_joint, rr_wheel_joint, fr_wheel_joint]
+  swerve_wheel_positions: [[0.23072, 0.21738], [-0.22928, 0.21738], [-0.23072, -0.21738], [0.22928, -0.21738]]
+  swerve_linear_gain: 14.28
+  swerve_angular_gain: 1.04
+  swerve_flip_velocity_scale: 0.35
+  swerve_steer_rate: 0.0
+  swerve_wheel_accel: 0.0
+  swerve_steer_blend: false
+  swerve_steer_limit_deg: 180.0
+  swerve_max_steer_deg: 150.0
+  wheel_radius: 0.07
+  wheel_velocity_gain: 5000.0
+  max_linear_speed: 0.5
+  max_angular_speed: 0.5
+  max_wheel_speed: 25.0
+  linear_accel: 1.2
+  angular_accel: 2.0
+  cmd_tau: 0.12

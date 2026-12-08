@@ -2,6 +2,11 @@ key: fiveages_w1
 label: FiveAges W1
 robot_usd: robots/humanoid/FiveAges/Gen1/W1/W1.usda
 robot_prim_name: W1
+env_dir: robots/humanoid/FiveAges/Gen1/W1/env
+default_env: fiveages
+variant_env_overrides:
+  Physics: physx
+  ROS: none
 variant_defaults:
   Physics: physx
   Chassis: default
@@ -20,3 +25,39 @@ variant_choices:
   Robot: [none, robot]
   Sensor: [none, sensors]
 physics_hz: 200
+
+ros2:
+  robot: fiveages_w1
+  mode: full_body
+  namespace: ""
+  type: rg75
+  left_type: rg75
+  right_type: rg75
+  enable_gripper: true
+  gripper_joint: left_gripper_joint
+
+chassis:
+  enabled: true
+  differential: true
+  virtual_omni: false
+  base_link_suffix: "Chassis/base_footprint"
+  drive_link_suffix: "W1/base_link"
+  world_frame: world
+  odom_frame: odom
+  base_frame: base_footprint
+  footprint_offset_xyz: [0.0, 0.0, 0.0]
+  cmd_vel_topic: cmd_vel
+  odom_topic: odom
+  wheel_joint_suffixes: [chassis_left_joint, chassis_right_joint]
+  wheel_separation: 0.3692
+  wheel_radius: 0.0842
+  wheel_cmd_sign: 1.0
+  wheel_side_signs: [1.0, 1.0]
+  wheel_velocity_gain: 10.0
+  differential_axis_aware: false
+  max_linear_speed: 0.5
+  max_angular_speed: 0.5
+  max_wheel_speed: 25.0
+  linear_accel: 1.2
+  angular_accel: 2.0
+  cmd_tau: 0.12

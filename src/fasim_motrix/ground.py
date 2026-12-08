@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fasim_motrix import log
+
 
 def fix_isaac_grid_ground(stage) -> dict[str, int]:
     """Adapt Isaac Grid ``default_environment`` for MotrixSim."""
@@ -154,4 +156,4 @@ def add_collision_only_ground(world, *, z: float = 0.0) -> None:
     visual = ground.visual
     visual.group = 3
     ground.visual = visual
-    print(f"ground: add collision-only infinite plane at z={z:g} (visual group=3)")
+    log.detail("ground", f"infinite collision plane at z={z:g} (visual group=3)")

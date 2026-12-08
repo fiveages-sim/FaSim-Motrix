@@ -148,7 +148,7 @@ def bake_material_input_connections(stage) -> int:
     falls back to defaults (gripper/chassis render gray).  Copy the value onto
     the shader input and drop the connection.
     """
-    from pxr import Usd, UsdShade
+    from pxr import Usd, UsdGeom, UsdShade
 
     baked = 0
     for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
@@ -189,6 +189,257 @@ def bake_material_input_connections(stage) -> int:
     return baked
 
 
+def _has_surface_shader(mat) -> bool:
+    for ctx in ("", "mdl"):
+        try:
+            shader, _, _ = mat.ComputeSurfaceSource(ctx)
+            if shader and shader.GetPrim().IsValid():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _parse_omnisurface_mdl_params(mdl_path) -> dict[str, object]:
+    """Extract constant parameters from an OmniSurface-wrapping MDL file."""
+    import re
+    from pathlib import Path
+
+    path = Path(mdl_path)
+    if not path.is_file():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return {}
+    if "::OmniSurface::OmniSurface" not in text and "OmniSurface(" not in text:
+        return {}
+    params: dict[str, object] = {"__is_omnisurface": True}
+    for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*color\(\s*([^)]+)\)", text):
+        parts = [p.strip().rstrip("fF") for p in match.group(2).split(",")]
+        if len(parts) == 3:
+            try:
+                params[match.group(1)] = tuple(float(x) for x in parts)
+            except ValueError:
+                pass
+        elif len(parts) == 1:
+            try:
+                v = float(parts[0])
+                params[match.group(1)] = (v, v, v)
+            except ValueError:
+                pass
+    for match in re.finditer(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(true|false|[+-]?\d+(?:\.\d+)?f?)\b",
+        text,
+    ):
+        key, raw_val = match.group(1), match.group(2)
+        if key in params:
+            continue
+        if raw_val in ("true", "false"):
+            params[key] = raw_val == "true"
+        else:
+            try:
+                params[key] = float(raw_val.rstrip("fF"))
+            except ValueError:
+                pass
+    return params
+
+
+def normalize_omnisurface_shaders(stage) -> int:
+    """Convert unsupported OmniSurface MDL/shaders to OmniPBR approximations."""
+    from pathlib import Path
+    from pxr import Gf, Sdf, Usd, UsdShade
+
+    converted = 0
+    for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
+        if not prim.IsValid() or not prim.IsA(UsdShade.Shader):
+            continue
+        shader = UsdShade.Shader(prim)
+        sub_attr = prim.GetAttribute("info:mdl:sourceAsset:subIdentifier")
+        sub_id = sub_attr.Get() if sub_attr and sub_attr.HasAuthoredValue() else None
+        id_attr = prim.GetAttribute("info:id")
+        shader_id = id_attr.Get() if id_attr and id_attr.HasAuthoredValue() else None
+
+        mdl_params: dict[str, object] = {}
+        mdl_attr = prim.GetAttribute("info:mdl:sourceAsset")
+        if mdl_attr and mdl_attr.HasAuthoredValue():
+            asset_val = mdl_attr.Get()
+            candidate = getattr(asset_val, "resolvedPath", "") or getattr(asset_val, "path", "")
+            if candidate:
+                mdl_params = _parse_omnisurface_mdl_params(Path(candidate))
+
+        known_ids = {"OmniSurface", "OmniSurfaceLite", "Natural_Plastic_E"}
+        if not mdl_params.get("__is_omnisurface") and sub_id not in known_ids and shader_id not in known_ids:
+            continue
+
+        diffuse = _as_vec3(
+            _shader_input(prim, "diffuse_reflection_color", mdl_params.get("diffuse_reflection_color")),
+            (0.95, 0.95, 0.92),
+        )
+        roughness = _as_float(
+            _shader_input(prim, "specular_reflection_roughness", mdl_params.get("specular_reflection_roughness")),
+            0.3,
+        )
+        metallic = _as_float(_shader_input(prim, "metalness", mdl_params.get("metalness")), 0.0)
+        default_trans_enabled = sub_id == "Natural_Plastic_E" and "enable_specular_transmission" not in mdl_params
+        default_trans_weight = 0.8 if default_trans_enabled else 0.0
+        trans_enabled = bool(
+            _shader_input(
+                prim,
+                "enable_specular_transmission",
+                mdl_params.get("enable_specular_transmission", default_trans_enabled),
+            )
+        )
+        trans_weight = _as_float(
+            _shader_input(prim, "specular_transmission_weight", mdl_params.get("specular_transmission_weight")),
+            default_trans_weight,
+        )
+
+        prim.CreateAttribute("info:implementationSource", Sdf.ValueTypeNames.Token).Set("id")
+        for prop in ("info:mdl:sourceAsset", "info:mdl:sourceAsset:subIdentifier"):
+            if prim.HasProperty(prop):
+                prim.RemoveProperty(prop)
+
+        if trans_enabled and trans_weight > 0.0:
+            glass_color = _as_vec3(
+                _shader_input(prim, "specular_transmission_color", mdl_params.get("specular_transmission_color")),
+                diffuse,
+            )
+            reflection_color = _as_vec3(
+                _shader_input(prim, "specular_reflection_color", mdl_params.get("specular_reflection_color")),
+                (1.0, 1.0, 1.0),
+            )
+            glass_ior = max(
+                1.05,
+                min(
+                    2.5,
+                    _as_float(
+                        _shader_input(prim, "specular_reflection_ior", mdl_params.get("specular_reflection_ior")),
+                        1.5,
+                    ),
+                ),
+            )
+            prim.CreateAttribute("info:id", Sdf.ValueTypeNames.Token).Set("OmniGlass")
+            shader.CreateInput("glass_color", Sdf.ValueTypeNames.Color3f).Set(
+                Gf.Vec3f(float(glass_color[0]), float(glass_color[1]), float(glass_color[2]))
+            )
+            shader.CreateInput("reflection_color", Sdf.ValueTypeNames.Color3f).Set(
+                Gf.Vec3f(float(reflection_color[0]), float(reflection_color[1]), float(reflection_color[2]))
+            )
+            shader.CreateInput("glass_ior", Sdf.ValueTypeNames.Float).Set(glass_ior)
+            shader.CreateInput("frosting_roughness", Sdf.ValueTypeNames.Float).Set(roughness)
+        else:
+            prim.CreateAttribute("info:id", Sdf.ValueTypeNames.Token).Set("OmniPBR")
+            shader.CreateInput("diffuse_color_constant", Sdf.ValueTypeNames.Color3f).Set(
+                Gf.Vec3f(float(diffuse[0]), float(diffuse[1]), float(diffuse[2]))
+            )
+            shader.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(roughness)
+            shader.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(metallic)
+            shader.CreateInput("specular_level", Sdf.ValueTypeNames.Float).Set(0.5)
+
+        shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        parent = prim.GetParent()
+        if parent and parent.IsValid() and parent.IsA(UsdShade.Material):
+            mat = UsdShade.Material(parent)
+            surf_out = mat.CreateSurfaceOutput()
+            if not surf_out.HasConnectedSource():
+                surf_out.ConnectToSource(shader.ConnectableAPI(), "surface")
+        converted += 1
+
+    if converted:
+        print(f"material: converted {converted} OmniSurface shader(s)")
+    return converted
+
+
+def fix_physics_only_material_bindings(stage) -> int:
+    """Re-bind meshes whose all-purpose material is a PhysicsMaterial.
+
+    Some SimReady props bind ``PhysicsMaterial`` as the all-purpose material
+    (only friction, no surface shader), so the mesh renders untextured.  Keep
+    the physics material as the physics-purpose binding and bind a sibling
+    visual material for shading.
+    """
+    from pxr import Usd, UsdGeom, UsdShade
+
+    fixed = 0
+    for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
+        if not prim.IsValid() or not prim.IsA(UsdGeom.Mesh):
+            continue
+        try:
+            binding = UsdShade.MaterialBindingAPI(prim)
+            mat, _ = binding.ComputeBoundMaterial()
+        except Exception:
+            continue
+        if mat is None or not mat.GetPrim().IsValid():
+            continue
+        if _has_surface_shader(mat):
+            continue
+        mat_prim = mat.GetPrim()
+        if "PhysicsMaterial" not in mat_prim.GetName() and not mat_prim.HasAPI("PhysicsMaterialAPI"):
+            continue
+        candidates = []
+        scope = mat_prim.GetParent()
+        while scope and scope.IsValid() and scope.GetPath() != "/":
+            for child in Usd.PrimRange(scope):
+                if child.IsA(UsdShade.Material) and child != mat_prim:
+                    candidate = UsdShade.Material(child)
+                    if _has_surface_shader(candidate):
+                        candidates.append(candidate)
+            if candidates:
+                break
+            scope = scope.GetParent()
+        if not candidates:
+            continue
+        visual = next(
+            (c for c in candidates if "Translucent" in c.GetPrim().GetName()),
+            candidates[0],
+        )
+        for node in (prim, prim.GetParent(), prim.GetParent().GetParent() if prim.GetParent() else None):
+            if node is None or not node.IsValid():
+                continue
+            try:
+                node_binding = UsdShade.MaterialBindingAPI(node)
+                node_mat, _ = node_binding.ComputeBoundMaterial()
+                if node_mat is None or not node_mat.GetPrim().IsValid() or node_mat.GetPath() != mat.GetPath():
+                    continue
+                UsdShade.MaterialBindingAPI.Apply(node)
+                node_binding = UsdShade.MaterialBindingAPI(node)
+                node_binding.Bind(
+                    visual,
+                    bindingStrength=UsdShade.Tokens.weakerThanDescendants,
+                    materialPurpose="",
+                )
+                node_binding.Bind(mat, materialPurpose="physics")
+                fixed += 1
+            except Exception:
+                continue
+    if fixed:
+        print(f"material: fixed {fixed} physics-only binding(s)")
+    return fixed
+
+
+def ensure_material_binding_api(stage) -> int:
+    """Apply ``UsdShade.MaterialBindingAPI`` on prims with authored ``material:binding*`` rels."""
+    from pxr import Usd, UsdShade
+
+    applied = 0
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if prim.IsPseudoRoot() or prim.HasAPI(UsdShade.MaterialBindingAPI):
+            continue
+        has_binding = any(
+            rel.GetName() == "material:binding"
+            or rel.GetName().startswith("material:binding:")
+            for rel in prim.GetRelationships()
+        )
+        if not has_binding:
+            continue
+        UsdShade.MaterialBindingAPI.Apply(prim)
+        applied += 1
+    if applied:
+        print(f"material: applied MaterialBindingAPI on {applied} prim(s)")
+    return applied
+
+
 def explode_instances(stage) -> int:
     """Clear ``instanceable`` so nested materials become editable after flatten."""
     from pxr import Usd
@@ -204,3 +455,30 @@ def explode_instances(stage) -> int:
         if changed == 0:
             break
     return total
+
+
+def restore_collision_enabled(flat, source) -> int:
+    """Restore ``physics:collisionEnabled`` overrides lost by flatten.
+
+    Scene payloads often add collision APIs to a prop (e.g. TableTop) in an
+    override layer; exploding/flattening can drop that enabled flag, which
+    makes the table non-collidable.  Only restore an explicit True from the
+    overlay; authored False stays disabled.
+    """
+    from pxr import Usd
+
+    restored = 0
+    for prim in Usd.PrimRange(flat.GetPseudoRoot()):
+        src = source.GetPrimAtPath(prim.GetPath())
+        if not src:
+            continue
+        src_attr = src.GetAttribute("physics:collisionEnabled")
+        if not src_attr or src_attr.Get() is not True:
+            continue
+        attr = prim.GetAttribute("physics:collisionEnabled")
+        if attr and attr.Get() is False:
+            attr.Set(True)
+            restored += 1
+    if restored:
+        print(f"collision: restored enabled=True on {restored} prim(s)")
+    return restored

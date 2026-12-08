@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from fasim_motrix import log
 from fasim_motrix.joints import iter_links
 
 
@@ -113,18 +114,166 @@ def _clipping_for_mount(
     # Hand / wrist mounts sit a few cm from the flange — keep a tighter near plane.
     handish = any(k in name.lower() for k in ("hand", "wrist", "gripper", "ee"))
     if handish and znear > min_near:
-        print(f"camera: {name} znear {znear:g} -> {min_near:g} (avoid clipping gripper)")
+        log.debug("camera", f"{name} znear {znear:g} -> {min_near:g} (avoid clipping gripper)")
         znear = min_near
     if zfar <= znear:
         zfar = znear + 10.0
     return znear, zfar
 
 
+def _record_camera_res(
+    by_path: dict[str, tuple[int, int]],
+    by_name: dict[str, tuple[int, int]],
+    targets,
+    width: int,
+    height: int,
+) -> None:
+    if width <= 0 or height <= 0:
+        return
+    res = (int(width), int(height))
+    for target in targets or ():
+        path = str(target)
+        if not path:
+            continue
+        by_path.setdefault(path, res)
+        leaf = path.rsplit("/", 1)[-1]
+        if leaf:
+            by_name.setdefault(leaf, res)
+
+
+def _is_editor_render_product(name: str, targets) -> bool:
+    if "omni_kit_widget_viewport" in name.lower():
+        return True
+    return any(str(t).startswith("/OmniverseKit_") for t in (targets or ()))
+
+
+def _scan_sdf_resolutions(
+    layer,
+    seen: set[str],
+    crp_path: dict[str, tuple[int, int]],
+    crp_name: dict[str, tuple[int, int]],
+    rp_path: dict[str, tuple[int, int]],
+    rp_name: dict[str, tuple[int, int]],
+) -> None:
+    from pxr import Sdf
+
+    layer_id = str(layer.realPath or layer.identifier)
+    if layer_id in seen:
+        return
+    seen.add(layer_id)
+
+    def walk(spec) -> None:
+        node_attr = spec.attributes.get("node:type")
+        node_type = getattr(node_attr, "default", None) if node_attr is not None else None
+        if node_type == "isaacsim.core.nodes.IsaacCreateRenderProduct":
+            w_attr = spec.attributes.get("inputs:width")
+            h_attr = spec.attributes.get("inputs:height")
+            w = getattr(w_attr, "default", None) if w_attr is not None else None
+            h = getattr(h_attr, "default", None) if h_attr is not None else None
+            rel = spec.relationships.get("inputs:cameraPrim")
+            targets = list(rel.targetPathList.GetAddedOrExplicitItems()) if rel is not None else []
+            if w is not None and h is not None:
+                _record_camera_res(crp_path, crp_name, targets, int(w), int(h))
+        elif spec.typeName == "RenderProduct":
+            rel = spec.relationships.get("camera")
+            targets = list(rel.targetPathList.GetAddedOrExplicitItems()) if rel is not None else []
+            if not _is_editor_render_product(spec.name, targets):
+                res_attr = spec.attributes.get("resolution")
+                val = getattr(res_attr, "default", None) if res_attr is not None else None
+                if val is not None and len(val) >= 2:
+                    _record_camera_res(rp_path, rp_name, targets, int(val[0]), int(val[1]))
+        for child in spec.nameChildren:
+            walk(child)
+
+    walk(layer.pseudoRoot)
+    base_dir = Path(layer.realPath).parent if layer.realPath else None
+    for sub in layer.subLayerPaths:
+        sub_s = str(sub).strip()
+        if not sub_s or "://" in sub_s:
+            continue
+        sub_path = Path(sub_s) if Path(sub_s).is_absolute() else (base_dir / sub_s if base_dir else None)
+        if sub_path is None or not sub_path.is_file():
+            continue
+        sub_layer = Sdf.Layer.FindOrOpen(str(sub_path))
+        if sub_layer is not None:
+            _scan_sdf_resolutions(sub_layer, seen, crp_path, crp_name, rp_path, rp_name)
+
+
+def read_usd_camera_resolutions(
+    stage=None,
+    *,
+    source_usd: Path | None = None,
+) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
+    """Read authored camera resolutions from USD ``IsaacCreateRenderProduct`` and ``RenderProduct``.
+
+    Returns ``(by_path, by_name)`` where ``IsaacCreateRenderProduct`` overrides
+    ``RenderProduct``. Editor viewport products (``omni_kit_widget_viewport_*`` /
+    ``/OmniverseKit_*``) are ignored.
+    """
+    crp_path: dict[str, tuple[int, int]] = {}
+    crp_name: dict[str, tuple[int, int]] = {}
+    rp_path: dict[str, tuple[int, int]] = {}
+    rp_name: dict[str, tuple[int, int]] = {}
+
+    if stage is not None:
+        for prim in stage.TraverseAll():
+            nt_attr = prim.GetAttribute("node:type")
+            nt = nt_attr.Get() if nt_attr and nt_attr.HasAuthoredValueOpinion() else None
+            if nt == "isaacsim.core.nodes.IsaacCreateRenderProduct":
+                w_attr = prim.GetAttribute("inputs:width")
+                h_attr = prim.GetAttribute("inputs:height")
+                w = w_attr.Get() if w_attr and w_attr.HasAuthoredValueOpinion() else None
+                h = h_attr.Get() if h_attr and h_attr.HasAuthoredValueOpinion() else None
+                rel = prim.GetRelationship("inputs:cameraPrim")
+                targets = rel.GetTargets() if rel else []
+                if w is not None and h is not None:
+                    _record_camera_res(crp_path, crp_name, targets, int(w), int(h))
+            elif prim.GetTypeName() == "RenderProduct":
+                rel = prim.GetRelationship("camera")
+                targets = rel.GetTargets() if rel else []
+                if _is_editor_render_product(prim.GetName(), targets):
+                    continue
+                res_attr = prim.GetAttribute("resolution")
+                val = res_attr.Get() if res_attr and res_attr.HasAuthoredValueOpinion() else None
+                if val is not None and len(val) >= 2:
+                    _record_camera_res(rp_path, rp_name, targets, int(val[0]), int(val[1]))
+
+    if source_usd is not None and Path(source_usd).is_file():
+        from pxr import Sdf
+
+        layer = Sdf.Layer.FindOrOpen(str(source_usd))
+        if layer is not None:
+            _scan_sdf_resolutions(layer, set(), crp_path, crp_name, rp_path, rp_name)
+
+    by_path = dict(rp_path)
+    by_path.update(crp_path)
+    by_name = dict(rp_name)
+    by_name.update(crp_name)
+    return by_path, by_name
+
+
+def _resolution_from_usd_aperture(
+    usd_cam,
+    *,
+    default_height: int = 720,
+) -> tuple[int, int]:
+    haper_attr = usd_cam.GetHorizontalApertureAttr()
+    vaper_attr = usd_cam.GetVerticalApertureAttr()
+    haper = float(haper_attr.Get() or 0.0) if haper_attr else 0.0
+    vaper = float(vaper_attr.Get() or 0.0) if vaper_attr else 0.0
+    if haper > 1e-6 and vaper > 1e-6:
+        aspect = max(0.5, min(3.0, haper / vaper))
+        width = max(2, int(round(default_height * aspect / 2.0)) * 2)
+        return width, default_height
+    return 1280, default_height
+
+
 def attach_usd_cameras(
     world,
     usd_path: Path,
     *,
-    resolution: tuple[int, int] = (320, 240),
+    resolution: tuple[int, int] | None = None,
+    source_usd: Path | None = None,
     render_target: str = "image",
     stage=None,
 ) -> int:
@@ -150,12 +299,17 @@ def attach_usd_cameras(
 
     links = _link_index(world)
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    by_path: dict[str, tuple[int, int]] = {}
+    by_name: dict[str, tuple[int, int]] = {}
+    if resolution is None:
+        by_path, by_name = read_usd_camera_resolutions(stage, source_usd=source_usd)
     target = (
         msd.RenderTarget.Image
         if str(render_target).lower() == "image"
         else msd.RenderTarget.Window
     )
     added = 0
+    summary: list[tuple[str, int, int]] = []
     used_names: set[str] = set()
     camera_prims = [
         p for p in Usd.PrimRange(stage.GetPseudoRoot()) if p.GetTypeName() == "Camera"
@@ -203,7 +357,7 @@ def attach_usd_cameras(
                 break
             parent = parent.GetParent()
         if parent_link is None:
-            print(f"camera: skip {prim.GetPath()} (no ancestor link)")
+            log.debug("camera", f"skip {prim.GetPath()} (no ancestor link)")
             continue
 
         m_cam = cache.GetLocalToWorldTransform(prim)
@@ -214,6 +368,18 @@ def attach_usd_cameras(
         cam_name = _unique_name(prim)
         used_names.add(cam_name)
         znear, zfar = _clipping_for_mount(clip, name=cam_name)
+        if resolution is not None:
+            res_w, res_h = int(resolution[0]), int(resolution[1])
+        else:
+            resolved = (
+                by_path.get(str(prim.GetPath()))
+                or by_name.get(prim.GetName())
+                or by_name.get(cam_name)
+            )
+            if resolved is not None:
+                res_w, res_h = resolved
+            else:
+                res_w, res_h = _resolution_from_usd_aperture(usd_cam)
         # Free tracking keeps the authored world pose and will NOT follow the
         # parent link; FixedLocal uses position/orientation in the link frame.
         cam = msd.Camera(
@@ -226,18 +392,21 @@ def attach_usd_cameras(
             znear=znear,
             zfar=zfar,
             render_target=target,
-            resolution=[int(resolution[0]), int(resolution[1])],
+            resolution=[res_w, res_h],
         )
         link = links[parent_link]
         cams = list(link.cameras or [])
         cams.append(cam)
         link.cameras = cams
         added += 1
-        print(
-            f"camera: {cam_name} -> {parent_link.rsplit('/', 1)[-1]} "
-            f"fovy={cam.fovy:.1f} znear={znear:g}"
+        summary.append((cam_name, res_w, res_h))
+        log.debug(
+            "camera",
+            f"{cam_name} -> {parent_link.rsplit('/', 1)[-1]} "
+            f"{res_w}x{res_h} fovy={cam.fovy:.1f} znear={znear:g}",
         )
 
     if added:
-        print(f"camera: attached {added} USD Camera(s)")
+        formatted = ", ".join(f"{name}({w}x{h})" for name, w, h in summary)
+        log.detail("cameras", f"{added} attached: {formatted}")
     return added

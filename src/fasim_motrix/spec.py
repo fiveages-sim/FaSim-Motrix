@@ -17,12 +17,26 @@ class PrepareOptions:
     # Bake Material.inputs:* -> Shader.inputs:* connections (Dex1 / Slamtec).
     bake_material_inputs: bool = True
     fix_mesh_collisions: bool = True
+    # How to remap USD ``physics:approximation = "sdf"`` for Motrix compatibility:
+    # "convexDecomposition" (preserves concavities & collides with convexHull/primitives),
+    # "convexHull" (single convex hull), or "keep" (leave as "sdf").
+    sdf_approximation: str = "convexDecomposition"
+    simplify_small_convex_decomposition: float = 0.0
     hide_wheel_collision_visuals: bool = True
     import_usd_cameras: bool = True
     # Motrix otherwise derives near clip from scene bounds; zooming the system
     # camera into a large FaSim scene clips the robot the same way wrist cams do.
     disable_near_clip: bool = True
     fix_isaac_grid: bool = True
+    # Motrix-only contact pad for drive-wheel collision cylinders (meters).
+    wheel_collision_pad: float = 0.0
+    # Suppress collisions between rigidly (fixed-joint) connected bodies; keeps
+    # only the heaviest body in each fixed component collidable. Motrix does not
+    # filter articulation self-collisions like PhysX, so overlapping body chunks
+    # (e.g. Gento body_link1/2/3) otherwise blow up the first step.
+    suppress_fixed_collisions: bool = False
+    # Deactivate collision shapes under links whose path contains any string.
+    suppress_link_collisions: tuple[str, ...] = ()
 
 
 @dataclass
@@ -48,9 +62,7 @@ class RobotSpec:
     # drive wheels) so cmd / wheel speeds can overcome caster scrub torque.
     wheel_velocity_joints: tuple[str, ...] = ()
     wheel_velocity_gain: float = 50.0
-    # PhysX/Newton mimic coefficient in the ``q_child = offset + g * q_ref``
-    # sense. 1.0 keeps authored sign; -1.0 restores the legacy CR5 flip.
-    mimic_gearing_sign: float = -1.0
+    disable_self_collision_links: tuple[str, ...] = ()
     mimic_spring_stiffness: float = 5.0e4
     mimic_spring_damping: float = 1.0e3
     convert_mimic: bool = True

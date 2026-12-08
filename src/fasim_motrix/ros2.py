@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import hashlib
+import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+from fasim_motrix import log
 
 if TYPE_CHECKING:
     from fasim_motrix.profile import Ros2Profile
@@ -24,6 +32,17 @@ _DEBUG = os.environ.get("FASIM_MOTRIX_DEBUG", "").strip().lower() in (
 )
 
 
+def _find_motrix_r2c_src(ws_root: Path) -> Path | None:
+    """Locate motrix_ros2_control Python source dir in the ROS workspace."""
+    for candidate in (
+        ws_root / "src" / "arms_ros2_control" / "hardwares" / "motrix_ros2_control",
+        ws_root / "src" / "motrix_ros2_control",
+    ):
+        if (candidate / "motrix_ros2_control").is_dir():
+            return candidate
+    return None
+
+
 def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
     """Build a ``bash -c`` command that sources ROS + workspace then runs ``inner``.
 
@@ -31,16 +50,17 @@ def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
     system Python / ROS Jazzy stack instead of the Motrix 3.13 venv.
     """
     setup = Path(setup_bash).expanduser()
-    src_pkg = setup.resolve().parent.parent / "src" / "motrix_ros2_control"
-    py_root = str(src_pkg) if (src_pkg / "motrix_ros2_control").is_dir() else ""
+    src_pkg = _find_motrix_r2c_src(setup.resolve().parent.parent)
+    py_root = str(src_pkg) if src_pkg is not None else ""
     py_export = f'export PYTHONPATH="{py_root}:$PYTHONPATH"; ' if py_root else ""
     return [
         "bash",
         "-c",
         "unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH; "
         "export PATH=/usr/bin:/bin; "
+        + f'source /opt/ros/jazzy/setup.bash && source "{setup}" && '
         + py_export
-        + f'source /opt/ros/jazzy/setup.bash && source "{setup}" && {inner}',
+        + inner,
     ]
 
 
@@ -68,8 +88,8 @@ def ensure_motrix_ros2_control_importable() -> None:
     except SystemExit:
         pass
     if setup is not None:
-        src_pkg = setup.parent.parent / "src" / "motrix_ros2_control"
-        if (src_pkg / "motrix_ros2_control").is_dir():
+        src_pkg = _find_motrix_r2c_src(setup.resolve().parent.parent)
+        if src_pkg is not None:
             src_s = str(src_pkg)
             if src_s in sys.path:
                 sys.path.remove(src_s)
@@ -95,7 +115,54 @@ def ensure_motrix_ros2_control_importable() -> None:
         ) from exc
 
 
+def _infer_ee_type_from_registry(model) -> str:
+    """Match the active hand against eef_control_registry side templates.
+
+    Isaac launches select the EEF type explicitly and compose controllers from
+    this registry; FaSim has no launch type, so match the template's joint list
+    against the loaded model instead of keeping a hard-coded type whitelist.
+    """
+    try:
+        import yaml
+        from ament_index_python.packages import get_package_share_directory
+
+        root = Path(get_package_share_directory("robot_common_launch"))
+        registry = yaml.safe_load(
+            (root / "config" / "eef_control_registry.yaml").read_text()
+        ) or {}
+    except Exception:
+        return ""
+    names = {str(n).rsplit("/", 1)[-1] for n in model.joint_names}
+    for key, entry in registry.items():
+        if str(key).startswith("_") or not isinstance(entry, dict):
+            continue
+        template = entry.get("template")
+        package = entry.get("package")
+        if not template or not package:
+            continue
+        try:
+            base = Path(get_package_share_directory(str(package)))
+            text = (base / template).read_text().replace("{side_}", "left_").replace("{side}", "left")
+            data = yaml.safe_load(text) or {}
+        except Exception:
+            continue
+        joints = []
+        for value in data.values():
+            if not isinstance(value, dict):
+                continue
+            params = value.get("ros__parameters") or {}
+            joints = [str(j) for j in (params.get("joints") or [])]
+            if joints:
+                break
+        if joints and all(j in names for j in joints):
+            return str(key)
+    return ""
+
+
 def infer_ee_type_from_model(model) -> str:
+    inferred = _infer_ee_type_from_registry(model)
+    if inferred:
+        return inferred
     names = " ".join(list(model.joint_names) + list(model.actuator_names)).lower()
     if "ag2f120" in names:
         return "AG2F120S"
@@ -108,6 +175,249 @@ def infer_ee_type_from_model(model) -> str:
     return ""
 
 
+def read_usd_ros2_info_file(
+    usd_path: Path | str | None,
+    *,
+    robot_prim_name: str = "",
+) -> str:
+    """Read authored ``inputs:infoFile`` from ``ROS2ControlLaunch`` in a USD layer.
+
+    Uses ``Sdf.Layer.FindOrOpen`` so local ``inputs:infoFile`` overrides (e.g.
+    ``fixed_base_tcp`` in env `.usda` scenes) are read quickly without opening
+    cloud payloads, even when ``ROS=none`` strips ``ROS_Control`` later.
+    """
+    if usd_path is None:
+        return ""
+    root_path = Path(usd_path)
+    if not root_path.is_file():
+        return ""
+
+    from pxr import Sdf
+
+    def _scan_layer(layer: Sdf.Layer, seen: set[str]) -> list[tuple[str, str]]:
+        layer_id = str(layer.realPath or layer.identifier)
+        if layer_id in seen:
+            return []
+        seen.add(layer_id)
+        hits: list[tuple[str, str]] = []
+
+        def walk(spec) -> None:
+            if spec.name == "ROS2ControlLaunch":
+                attr = spec.attributes.get("inputs:infoFile")
+                val = getattr(attr, "default", None) if attr is not None else None
+                if isinstance(val, str) and val.strip():
+                    hits.append((str(spec.path), val.strip()))
+            for child in spec.nameChildren:
+                walk(child)
+
+        walk(layer.pseudoRoot)
+        if hits:
+            return hits
+        base_dir = Path(layer.realPath).parent if layer.realPath else root_path.parent
+        for sub in layer.subLayerPaths:
+            sub_str = str(sub).strip()
+            if not sub_str or "://" in sub_str:
+                continue
+            sub_path = (base_dir / sub_str).resolve() if not Path(sub_str).is_absolute() else Path(sub_str)
+            if not sub_path.is_file():
+                continue
+            sub_layer = Sdf.Layer.FindOrOpen(str(sub_path))
+            if sub_layer is not None:
+                hits = _scan_layer(sub_layer, seen)
+                if hits:
+                    return hits
+        return []
+
+    root_layer = Sdf.Layer.FindOrOpen(str(root_path))
+    if root_layer is None:
+        return ""
+    matches = _scan_layer(root_layer, set())
+    if not matches:
+        return ""
+    if robot_prim_name:
+        token = f"/{robot_prim_name}/"
+        for prim_path, value in matches:
+            if token in prim_path:
+                return value
+    return matches[0][1]
+
+
+_EMIT_CACHE_VERSION = 1
+_EMIT_DEP_EXTS = frozenset(
+    {".yaml", ".yml", ".xacro", ".urdf", ".xml", ".info", ".py", ".json"}
+)
+_EMIT_DEP_SKIP_DIRS = frozenset(
+    {"meshes", "meshes_dae", "textures", "__pycache__", ".git"}
+)
+_PLANNING_URDF_RE = re.compile(r"planning_urdf_path:\s*['\"]?([^'\"\n#]+)")
+
+
+def _emit_cache_root() -> Path | None:
+    raw = os.environ.get("FASIM_MOTRIX_EMIT_CACHE", "").strip()
+    if raw.lower() in ("0", "false", "off", "none"):
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".cache" / "motrixsim" / "fasim_ros2_emit"
+
+
+def _emit_dependency_fingerprint(setup_bash: Path) -> str:
+    """Hash mtime/size of ROS control/description config files under workspace."""
+    setup_resolved = setup_bash.resolve()
+    install_dir = setup_resolved.parent
+    ws_root = install_dir.parent
+    entries: list[list[Any]] = []
+    if setup_resolved.is_file():
+        st = setup_resolved.stat()
+        entries.append([str(setup_resolved), st.st_mtime_ns, st.st_size])
+
+    roots: list[Path] = [
+        install_dir / "motrix_ros2_control",
+        ws_root / "src" / "arms_ros2_control" / "hardwares" / "motrix_ros2_control",
+        ws_root / "src" / "motrix_ros2_control",
+        install_dir / "robot_common_launch",
+        *sorted(install_dir.glob("*_description")),
+    ]
+    seen_real_dirs: set[str] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            real_dir = os.path.realpath(dirpath)
+            if real_dir in seen_real_dirs:
+                dirnames[:] = []
+                continue
+            seen_real_dirs.add(real_dir)
+            dirnames[:] = sorted(d for d in dirnames if d not in _EMIT_DEP_SKIP_DIRS)
+            for fn in sorted(filenames):
+                if os.path.splitext(fn)[1].lower() not in _EMIT_DEP_EXTS:
+                    continue
+                fp = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(fp)
+                    entries.append([fp, st.st_mtime_ns, st.st_size])
+                except OSError:
+                    continue
+    blob = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(blob).hexdigest()[:16]
+
+
+def _extract_planning_urdf_paths(yaml_text: str) -> list[str]:
+    paths: list[str] = []
+    for match in _PLANNING_URDF_RE.finditer(yaml_text):
+        p = match.group(1).strip()
+        if p and p not in paths:
+            paths.append(p)
+    return paths
+
+
+def _emit_cache_lookup(cache_root: Path, key: str) -> tuple[dict, list[str]] | None:
+    entry = cache_root / key
+    meta_path = entry / "meta.json"
+    yaml_cached = entry / "control.yaml"
+    urdf_cached = entry / "robot.urdf"
+    atm_cached = entry / "atm_params.yaml"
+    if not (meta_path.is_file() and yaml_cached.is_file() and urdf_cached.is_file()):
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    has_atm = bool(meta.get("has_atm_params"))
+    if has_atm and not atm_cached.is_file():
+        return None
+    for p in meta.get("planning_urdf_paths") or []:
+        if not os.path.isfile(str(p)):
+            return None
+
+    try:
+        fd, temp_yaml = tempfile.mkstemp(prefix="ros2_control_cached_", suffix=".yaml")
+        os.close(fd)
+        shutil.copyfile(yaml_cached, temp_yaml)
+    except OSError:
+        return None
+
+    payload = dict(meta.get("payload") or {})
+    if "yaml_path" not in payload or "robot_description_path" not in payload:
+        try:
+            os.unlink(temp_yaml)
+        except OSError:
+            pass
+        return None
+    payload["yaml_path"] = temp_yaml
+    payload["robot_description_path"] = str(urdf_cached)
+    payload["arms_target_manager_params"] = str(atm_cached) if has_atm else None
+    try:
+        os.utime(entry, None)
+    except OSError:
+        pass
+    return payload, [str(w) for w in (meta.get("warnings") or [])]
+
+
+def _emit_cache_store(
+    cache_root: Path,
+    key: str,
+    payload: dict,
+    warnings: list[str],
+) -> None:
+    yaml_src = Path(str(payload.get("yaml_path") or ""))
+    urdf_src = Path(str(payload.get("robot_description_path") or ""))
+    if not (yaml_src.is_file() and urdf_src.is_file()):
+        return
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+
+    entry = cache_root / key
+    tmp_dir = cache_root / f".{key}.{os.getpid()}.tmp"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(yaml_src, tmp_dir / "control.yaml")
+        shutil.copyfile(urdf_src, tmp_dir / "robot.urdf")
+        atm_src_raw = payload.get("arms_target_manager_params")
+        has_atm = False
+        if atm_src_raw and Path(str(atm_src_raw)).is_file():
+            shutil.copyfile(str(atm_src_raw), tmp_dir / "atm_params.yaml")
+            has_atm = True
+
+        yaml_text = yaml_src.read_text(encoding="utf-8", errors="replace")
+        stored_payload = dict(payload)
+        stored_payload["yaml_path"] = "control.yaml"
+        stored_payload["robot_description_path"] = "robot.urdf"
+        stored_payload["arms_target_manager_params"] = (
+            "atm_params.yaml" if has_atm else None
+        )
+        meta = {
+            "payload": stored_payload,
+            "has_atm_params": has_atm,
+            "planning_urdf_paths": _extract_planning_urdf_paths(yaml_text),
+            "warnings": warnings,
+        }
+        (tmp_dir / "meta.json").write_text(
+            json.dumps(meta, sort_keys=True), encoding="utf-8"
+        )
+        if entry.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, entry)
+    except OSError:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return
+
+    try:
+        dirs = sorted(
+            (d for d in cache_root.iterdir() if d.is_dir() and not d.name.startswith(".")),
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        for old in dirs[16:]:
+            shutil.rmtree(old, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def run_motrix_emit_control(
     *,
     robot: str,
@@ -117,7 +427,35 @@ def run_motrix_emit_control(
     enable_gripper: bool,
     mode: str = "demo",
     simple_position: bool = False,
+    info_file: str = "",
 ) -> dict:
+    info_clean = str(info_file or "").strip()
+    cache_root = None if log.is_debug() else _emit_cache_root()
+    cache_key = ""
+    if cache_root is not None:
+        key_payload = {
+            "v": _EMIT_CACHE_VERSION,
+            "robot": robot,
+            "robot_type": robot_type or "",
+            "namespace": namespace or "",
+            "setup_bash": str(setup_bash.resolve()),
+            "enable_gripper": bool(enable_gripper),
+            "mode": mode or "demo",
+            "simple_position": bool(simple_position),
+            "info_file": info_clean,
+            "deps": _emit_dependency_fingerprint(setup_bash),
+        }
+        cache_key = hashlib.sha1(
+            json.dumps(key_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        hit = _emit_cache_lookup(cache_root, cache_key)
+        if hit is not None:
+            cached_payload, warnings = hit
+            if warnings:
+                print("\n".join(warnings))
+            log.debug("ros2", f"emit cache hit ({cache_key})")
+            return cached_payload
+
     args = [
         "/usr/bin/python3",
         "-m",
@@ -135,21 +473,21 @@ def run_motrix_emit_control(
         "--simple-position",
         "true" if simple_position else "false",
     ]
-    src_pkg = setup_bash.parent.parent / "src" / "motrix_ros2_control"
-    py_export = ""
-    if (src_pkg / "motrix_ros2_control").is_dir():
-        py_export = f'export PYTHONPATH="{src_pkg}:$PYTHONPATH"; '
+    if info_clean:
+        args.extend(["--info-file", info_clean])
+    src_pkg = _find_motrix_r2c_src(setup_bash.resolve().parent.parent)
+    py_export = f'export PYTHONPATH="{src_pkg}:$PYTHONPATH"; ' if src_pkg is not None else ""
     cmd = [
         "bash",
         "-c",
         "unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH; "
         "export PATH=/usr/bin:/bin; "
-        + py_export
         + f'source /opt/ros/jazzy/setup.bash && source "{setup_bash}" && '
+        + py_export
         + subprocess.list2cmdline(args),
     ]
-    if _DEBUG:
-        print(f"ros2 emit: {subprocess.list2cmdline(args)}")
+    if log.is_debug():
+        log.debug("ros2", f"emit: {subprocess.list2cmdline(args)}")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise SystemExit(
@@ -167,8 +505,19 @@ def run_motrix_emit_control(
         ) from exc
     if "yaml_path" not in payload or "robot_description_path" not in payload:
         raise SystemExit(f"motrix_emit_control payload missing keys: {payload!r}")
+    important: list[str] = []
     if proc.stderr:
-        print(proc.stderr.rstrip())
+        important = [
+            ln
+            for ln in proc.stderr.splitlines()
+            if "[WARN]" in ln or "[ERROR]" in ln
+        ]
+        if log.is_debug():
+            print(proc.stderr.rstrip())
+        elif important:
+            print("\n".join(important))
+    if cache_root is not None and cache_key:
+        _emit_cache_store(cache_root, cache_key, payload, important)
     return payload
 
 
@@ -263,17 +612,13 @@ def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
             "actuator": actuator,
             "actuator_name": aname,
         }
-        if _DEBUG:
-            print(
-                f"ros2-control map: {ros_name} → joint={jname}"
-                + (f" actuator={aname}" if aname else " (no actuator)")
-            )
+        log.debug(
+            "ros2",
+            f"map: {ros_name} → joint={jname}"
+            + (f" actuator={aname}" if aname else " (no actuator)"),
+        )
     if not mapping:
         raise SystemExit("ros2-control: failed to map any joints to the Motrix model")
-    print(
-        f"ros2-control: mapped {len(mapping)} joints "
-        f"(set FASIM_MOTRIX_DEBUG=1 for per-joint lines)"
-    )
     return mapping
 
 
@@ -319,14 +664,14 @@ def _resolve_emit_type(args: Any, model, ros2_profile: Ros2Profile | None) -> st
             return str(ee)
         inferred = infer_ee_type_from_model(model)
         if inferred:
-            print(f"ros2-control: inferred EE type={inferred!r} from Motrix model")
+            log.detail("ros2", f"inferred EE type={inferred!r} from Motrix model")
             return inferred
         return ""
     if ros2_profile and ros2_profile.type:
         return ros2_profile.type
     inferred = infer_ee_type_from_model(model)
     if inferred:
-        print(f"ros2-control: inferred EE type={inferred!r} from Motrix model")
+        log.detail("ros2", f"inferred EE type={inferred!r} from Motrix model")
     return inferred
 
 
@@ -445,12 +790,29 @@ def _filter_broadcaster_joints(yaml_path: str | Path, urdf_xml: str) -> None:
             return
         params["joints"] = filtered
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-        print(
-            "ros2-control: broadcaster filtered to URDF joints "
-            f"({len(filtered)} of {len(joints)})"
+        log.detail(
+            "ros2",
+            f"broadcaster filtered to URDF joints ({len(filtered)} of {len(joints)})",
         )
     except Exception as exc:
-        print(f"ros2-control: broadcaster filter skipped: {exc}")
+        log.detail("ros2", f"broadcaster filter skipped: {exc}")
+
+
+def configure_rclcpp_log_level(
+    *, warn_only: bool | None = None, cdll_loader=None
+) -> bool:
+    """Quiet in-process rclcpp/controller_manager INFO chatter unless debugging."""
+    use_warn = (not log.is_debug()) if warn_only is None else bool(warn_only)
+    if not use_warn:
+        return False
+    loader = cdll_loader or ctypes.CDLL
+    try:
+        lib = loader("librcutils.so")
+        lib.rcutils_logging_initialize()
+        lib.rcutils_logging_set_default_logger_level(30)  # WARN
+        return True
+    except (OSError, AttributeError):
+        return False
 
 
 def setup_ros2_control(
@@ -459,8 +821,11 @@ def setup_ros2_control(
     data,
     *,
     ros2_profile: Ros2Profile | None = None,
+    usd_path: Path | None = None,
+    robot_prim_name: str = "",
     frames_out: dict[str, str] | None = None,
     joint_limits_out: dict[str, tuple[float, float]] | None = None,
+    summary_out: dict[str, Any] | None = None,
 ):
     """Emit config, bind buffers, bring up in-process CM + host companions.
 
@@ -502,6 +867,24 @@ def setup_ros2_control(
         # Legacy CR5 smoke-test default when gripper requested without type.
         ee_type = "AG2F90-C"
 
+    cli_info = str(getattr(args, "ros2_info_file", "") or "").strip()
+    usd_info = (
+        ""
+        if cli_info
+        else read_usd_ros2_info_file(usd_path, robot_prim_name=robot_prim_name)
+    )
+    prof_info = str(ros2_profile.info_file or "").strip() if ros2_profile else ""
+    if cli_info:
+        info_file, info_source = cli_info, "cli"
+    elif usd_info:
+        info_file, info_source = usd_info, "usd"
+    elif prof_info:
+        info_file, info_source = prof_info, "profile"
+    else:
+        info_file, info_source = "", ""
+    if info_file and summary_out is None:
+        log.detail("ros2", f"OCS2 info_file={info_file!r} ({info_source})")
+
     payload = run_motrix_emit_control(
         robot=stem,
         robot_type=ee_type,
@@ -510,6 +893,7 @@ def setup_ros2_control(
         enable_gripper=enable_gripper,
         mode=mode or "demo",
         simple_position=bool(getattr(args, "ros2_simple_position", False)),
+        info_file=info_file,
     )
     if frames_out is not None:
         frames_out.update(
@@ -536,6 +920,8 @@ def setup_ros2_control(
             ros_joints.append(gname)
 
     mapping = build_ros2_joint_maps(model, ros_joints)
+    if summary_out is None:
+        log.detail("ros2", f"mapped {len(mapping)} joints (FASIM_MOTRIX_DEBUG=1 for per-joint lines)")
     buffers: dict = {}
     bind_motrix_joints(list(mapping.keys()), buffers)
     sync_state_to_buffers(mapping, buffers, data)
@@ -547,6 +933,7 @@ def setup_ros2_control(
     if joint_limits_out is not None:
         joint_limits_out.update(read_urdf_joint_limits(urdf_path))
     ns = payload.get("namespace") or namespace or ""
+    configure_rclcpp_log_level()
     mcm = MotrixControlManager()
     mcm.setup(
         urdf_xml,
@@ -556,10 +943,12 @@ def setup_ros2_control(
         publish_clock=True,
     )
     activate = list(payload.get("activate") or [])
-    print(f"ros2-control activate: {activate}")
+    if summary_out is None:
+        log.detail("ros2", f"activate: {', '.join(activate) if activate else '(none)'}")
     mcm.activate(activate)
 
     companions = None
+    companion_nodes: list[str] = []
     if not getattr(args, "ros2_no_companions", False):
         companions = Ros2HostCompanions(
             setup_bash=setup_bash,
@@ -569,10 +958,35 @@ def setup_ros2_control(
         atm_params = payload.get("arms_target_manager_params") or None
         enable_atm = (not getattr(args, "ros2_no_atm", False)) and bool(atm_params)
         if not getattr(args, "ros2_no_atm", False) and not atm_params:
-            print("ros2-control: ATM params missing from emit; skipping arms_target_manager")
-        companions.start_all(
-            urdf_xml=urdf_xml,
-            arms_target_manager_params=atm_params,
-            enable_atm=enable_atm,
-        )
+            log.detail("ros2", "ATM params missing from emit; skipping arms_target_manager")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            companions.start_all(
+                urdf_xml=urdf_xml,
+                arms_target_manager_params=atm_params,
+                enable_atm=enable_atm,
+            )
+        for line in buf.getvalue().splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            if any(tok in text for tok in ("skipped", "WARN", "ERROR")):
+                log.detail("ros2", text)
+            else:
+                log.debug("ros2", text)
+        procs = getattr(companions, "_procs", {}) or {}
+        for key, label in (("rsp", "robot_state_publisher"), ("atm", "arms_target_manager")):
+            proc = procs.get(key)
+            if proc is not None:
+                companion_nodes.append(f"{label}(pid={proc.pid})")
+        if summary_out is None and companion_nodes:
+            log.detail("nodes", ", ".join(companion_nodes))
+
+    if summary_out is not None:
+        summary_out["mapped_joints"] = len(mapping)
+        summary_out["activate"] = activate
+        if info_file:
+            summary_out["info_file"] = (info_file, info_source)
+        if companion_nodes:
+            summary_out["nodes"] = companion_nodes
     return mcm, mapping, buffers, companions

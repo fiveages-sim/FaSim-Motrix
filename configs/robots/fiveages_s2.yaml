@@ -2,6 +2,11 @@ key: fiveages_s2
 label: FiveAges S2
 robot_usd: robots/humanoid/FiveAges/Gen2/S2/FiveAges_S2.usda
 robot_prim_name: FiveAges_S2
+env_dir: robots/humanoid/FiveAges/Gen2/S2/env
+default_env: empty
+variant_env_overrides:
+  Physics: physx
+  ROS: none
 variant_defaults:
   Physics: physx
   Visual: default
@@ -25,3 +30,16 @@ variant_choices:
   Sensor: [none, sensors]
 pip_cameras: [head_camera, body_camera1, body_camera2]
 physics_hz: 200
+
+ros2:
+  robot: fiveages_s2
+  mode: full_body
+  namespace: ""
+  type: ag2f90_c
+  left_type: ag2f90_c
+  right_type: ag2f90_c
+  enable_gripper: true
+  gripper_joint: left_gripper_joint
+
+initial_joint_positions:
+  lift_joint: 0.19

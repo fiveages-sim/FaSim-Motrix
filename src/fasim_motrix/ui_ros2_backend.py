@@ -13,12 +13,13 @@ Mode     ``wbc_ui_snapshot()``  ``send_mode(str)``
 from __future__ import annotations
 
 import logging
-import math
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from fasim_motrix import log
 
 logger = logging.getLogger(__name__)
 
@@ -116,17 +117,6 @@ TELEOP_BODY = "Body"
 TELEOP_HEAD = "Head"
 
 
-def _quat_mul(a, b):
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    )
-
-
 class Ros2ControlBackend:
     """Owns one in-process ``ROS2RobotInterface`` for the Motrix Control tab."""
 
@@ -140,6 +130,8 @@ class Ros2ControlBackend:
         base_frame: str = "base_footprint",
         left_ee_frame: str = "",
         right_ee_frame: str = "",
+        body_frame: str = "",
+        head_frame: str = "",
         joint_limits: dict[str, tuple[float, float]] | None = None,
     ) -> None:
         self._iface = interface
@@ -154,13 +146,13 @@ class Ros2ControlBackend:
             "left": str(left_ee_frame or ""),
             "right": str(right_ee_frame or ""),
         }
+        self._body_frame = str(body_frame or "")
+        self._head_frame = str(head_frame or "")
         self._joint_limits = dict(joint_limits or {})
         self._cmd_vel_pub = None
         self._gripper_percent: dict[str, float] = {}
         self._last_cap_log: tuple | None = None
         self._last_targets: dict[str, tuple[float, ...] | None] = {}
-        self._head_target: Any = None
-        self._head_target_stamp = 0.0
 
     @classmethod
     def connect(
@@ -175,6 +167,8 @@ class Ros2ControlBackend:
         base_frame: str = "base_footprint",
         left_ee_frame: str = "",
         right_ee_frame: str = "",
+        body_frame: str = "",
+        head_frame: str = "",
         joint_limits: dict[str, tuple[float, float]] | None = None,
         setup_bash: Any = None,  # unused; kept for call-site compat
     ) -> Ros2ControlBackend:
@@ -190,12 +184,15 @@ class Ros2ControlBackend:
             gripper_enabled=bool(gripper_enabled),
             joint_state_timeout=3.0,
             nav_enabled=False,
+            sync_controller_params=False,
+            connect_ready_timeout=0.05,
         )
         iface = ROS2RobotInterface(config)
         iface.connect()
-        print(
-            f"ros2-ui: connected ROS2RobotInterface "
-            f"(node={config.node_name!r}, ns={ns or '/'}, py={sys.version.split()[0]})"
+        log.detail(
+            "ros2-ui",
+            f"connected ROS2RobotInterface "
+            f"(node={config.node_name!r}, ns={ns or '/'}, py={sys.version.split()[0]})",
         )
         return cls(
             iface,
@@ -205,6 +202,8 @@ class Ros2ControlBackend:
             base_frame=base_frame,
             left_ee_frame=left_ee_frame,
             right_ee_frame=right_ee_frame,
+            body_frame=body_frame,
+            head_frame=head_frame,
             joint_limits=joint_limits,
         )
 
@@ -233,6 +232,8 @@ class Ros2ControlBackend:
             self.send_cmd_vel(0.0, 0.0, 0.0)
             self.send_arm_velocity("left", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
             self.send_arm_velocity("right", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+            self.send_body_velocity((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+            self.send_head_velocity((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         except Exception:
             pass
         iface = self._iface
@@ -334,14 +335,15 @@ class Ros2ControlBackend:
             )
             if cap_key != self._last_cap_log:
                 self._last_cap_log = cap_key
-                print(
-                    "ros2-ui: WBC body modes=" + ",".join(body_options)
+                log.detail(
+                    "ros2-ui",
+                    "WBC body modes=" + ",".join(body_options)
                     + " head modes=" + ",".join(head_options)
                     + (
                         " (HEAD_TRACKING unavailable: controller task config)"
                         if "HEAD_TRACKING" not in head_options
                         else ""
-                    )
+                    ),
                 )
 
         body_mode = "BODY_FREE"
@@ -367,6 +369,27 @@ class Ros2ControlBackend:
                 head_mode = command
                 break
 
+        def _to_base(pose: Any, frame_id: Any) -> Any:
+            """Normalize controller targets into the OCS2 base frame.
+
+            The gizmo composes them with the live Motrix base-link pose, which is
+            reliable even when a fixed-base robot has no ``world`` TF frame.
+            """
+            if pose is None:
+                return None
+            source = str(frame_id or "").strip().lstrip("/")
+            target = str(self._base_frame or "base_footprint").strip().lstrip("/")
+            if not source or source == target:
+                return pose
+            fn = getattr(self._iface, "transform_pose", None)
+            if fn is None:
+                return pose
+            try:
+                transformed = fn(pose, source, target)
+            except Exception:
+                return pose
+            return transformed if transformed is not None else pose
+
         def _pose7(pose: Any) -> tuple[float, ...] | None:
             if pose is None:
                 return None
@@ -391,20 +414,28 @@ class Ros2ControlBackend:
         for side in ("left", "right"):
             handler = self.arm_handler(side)
             getter = getattr(handler, "get_target_pose", None) if handler else None
+            frame_getter = getattr(handler, "get_target_frame_id", None) if handler else None
             try:
                 pose = getter() if getter else None
+                frame = frame_getter() if frame_getter else None
             except Exception:
-                pose = None
-            targets[f"{side}_arm"] = _cached_target(f"{side}_arm", pose)
+                pose, frame = None, None
+            targets[f"{side}_arm"] = _cached_target(
+                f"{side}_arm", _to_base(pose, frame)
+            )
         try:
             body_getter = getattr(self._iface, "get_body_current_target_pose", None)
             body_pose = body_getter() if body_getter else None
+            body_frame = getattr(self._iface, "body_current_target_pose_frame_id", None)
         except Exception:
-            body_pose = None
-        targets["body"] = _cached_target("body", body_pose)
-        targets["head"] = _cached_target(
-            "head", getattr(self._iface, "head_current_target_pose", None)
-        )
+            body_pose, body_frame = None, None
+        targets["body"] = _cached_target("body", _to_base(body_pose, body_frame))
+        try:
+            head_pose = getattr(self._iface, "head_current_target_pose", None)
+            head_frame = getattr(self._iface, "head_current_target_pose_frame_id", None)
+        except Exception:
+            head_pose, head_frame = None, None
+        targets["head"] = _cached_target("head", _to_base(head_pose, head_frame))
 
         return {
             "waiting": False,
@@ -421,6 +452,7 @@ class Ros2ControlBackend:
             "has_bimanual": _cap("has_bimanual_coupling"),
             "has_home": _cap("has_home_joint_reference"),
             "targets": targets,
+            "targets_frame": "base",
         }
 
     # --- Gripper / dexterous hand ------------------------------------------
@@ -648,7 +680,7 @@ class Ros2ControlBackend:
             from geometry_msgs.msg import Twist
 
             self._cmd_vel_pub = node.create_publisher(Twist, "cmd_vel", 10)
-            print("ros2-ui: teleop cmd_vel publisher ready")
+            log.debug("ros2-ui", "teleop cmd_vel publisher ready")
             return True
         except Exception as exc:
             print(f"ros2-ui: cmd_vel publisher failed: {exc}")
@@ -686,7 +718,15 @@ class Ros2ControlBackend:
         return opts
 
     def body_teleop_available(self) -> bool:
-        return getattr(self._iface, "body_target_relative_pub", None) is not None
+        return getattr(self._iface, "body_target_twist_pub", None) is not None
+
+    def _resolve_body_frame_id(self, frame: str | None) -> str:
+        name = (frame or "Base").strip().lower()
+        if name in ("body", "ee", "local", "tool", "tcp"):
+            return self._body_frame or self._base_frame
+        if name in ("world", "global", "odom"):
+            return self._world_frame
+        return self._base_frame
 
     def send_body_relative(
         self,
@@ -696,8 +736,11 @@ class Ros2ControlBackend:
         dyaw: float = 0.0,
         droll: float = 0.0,
         dpitch: float = 0.0,
+        *,
+        frame: str = "Base",
     ) -> None:
         """One body Cartesian jog step (body mode is auto-switched to TRACKING)."""
+        frame_id = self._resolve_body_frame_id(frame)
         self._bg(
             "body-relative",
             lambda: self._iface.send_body_relative(
@@ -707,38 +750,71 @@ class Ros2ControlBackend:
                 float(droll),
                 float(dpitch),
                 float(dyaw),
+                frame_id=frame_id,
             ),
         )
 
-    def head_teleop_available(self) -> bool:
-        """True when the WBC exposes /head_target and a current target pose."""
-        if getattr(self._iface, "head_target_pub", None) is None:
-            return False
-        return self._head_target is not None or (
-            getattr(self._iface, "head_current_target_pose", None) is not None
+    def send_body_velocity(
+        self,
+        linear: tuple[float, float, float],
+        angular: tuple[float, float, float],
+        *,
+        frame: str | None = None,
+    ) -> None:
+        """Publish body Cartesian velocity via ``body_target/twist`` or ``/twist/stamped``."""
+        if self._iface is None:
+            return
+        frame_id = ""
+        if frame is not None and frame.strip().lower() != self.twist_frame.lower():
+            frame_id = self._resolve_body_frame_id(frame)
+
+        def _publish() -> None:
+            if frame_id:
+                self._iface.send_body_velocity(linear, angular, frame_id=frame_id)
+            else:
+                self._iface.send_body_velocity(linear, angular)
+
+        is_nonzero = any(abs(float(v)) >= 1e-9 for v in (*linear, *angular))
+        wbc_state = getattr(self._iface, "wbc_state", None)
+        body_tracking_state = getattr(self._iface, "BODY_MODE_TO_STATE", {}).get(
+            "BODY_TRACKING"
         )
+        needs_switch = (
+            is_nonzero
+            and body_tracking_state is not None
+            and (
+                wbc_state is None
+                or getattr(wbc_state, "body_state", None) != body_tracking_state
+            )
+        )
+        if needs_switch:
+            self._bg("body-velocity", _publish)
+            return
+        try:
+            with self._lock:
+                _publish()
+        except Exception as exc:
+            print(f"ros2-ui: body velocity failed: {exc}")
 
-    def _head_target_pose(self):
-        """Current head target pose, re-seeded from the interface when stale."""
-        from geometry_msgs.msg import Pose
+    def head_teleop_available(self) -> bool:
+        """True when the interface exposes ``head_target/twist``."""
+        return getattr(self._iface, "head_target_twist_pub", None) is not None
 
-        now = time.perf_counter()
-        if self._head_target is None or now - self._head_target_stamp > 1.0:
-            current = getattr(self._iface, "head_current_target_pose", None)
-            if current is None:
-                # send_head_target() clears the callback cache; keep the last
-                # local target instead of dropping the jog command.
-                return self._head_target
-            pose = Pose()
-            pose.position.x = float(current.position.x)
-            pose.position.y = float(current.position.y)
-            pose.position.z = float(current.position.z)
-            pose.orientation.x = float(current.orientation.x)
-            pose.orientation.y = float(current.orientation.y)
-            pose.orientation.z = float(current.orientation.z)
-            pose.orientation.w = float(current.orientation.w)
-            self._head_target = pose
-        return self._head_target
+    def _resolve_head_frame_id(self, frame: str | None) -> str:
+        name = (frame or "Base").strip().lower()
+        if name in ("head", "ee", "local", "tool", "tcp"):
+            return (
+                self._head_frame
+                or getattr(
+                    getattr(self._iface, "config", None),
+                    "head_marker_link_name",
+                    "",
+                )
+                or "head_link2"
+            )
+        if name in ("world", "global", "odom"):
+            return self._world_frame
+        return self._base_frame
 
     def send_head_relative(
         self,
@@ -748,49 +824,47 @@ class Ros2ControlBackend:
         dyaw: float = 0.0,
         droll: float = 0.0,
         dpitch: float = 0.0,
+        *,
+        frame: str = "Base",
     ) -> None:
-        """One head Cartesian jog step (HEAD_TRACKING absolute target)."""
-        target = self._head_target_pose()
-        if target is None:
+        """One head Cartesian jog step via ``head_target/relative``."""
+        if self._iface is None:
             return
-        target.position.x = float(target.position.x) + float(dx)
-        target.position.y = float(target.position.y) + float(dy)
-        target.position.z = float(target.position.z) + float(dz)
-        if abs(droll) > 1e-9 or abs(dpitch) > 1e-9 or abs(dyaw) > 1e-9:
-            import math
+        frame_id = self._resolve_head_frame_id(frame)
+        self._bg(
+            "head-relative",
+            lambda: self._iface.send_head_relative(
+                float(dx),
+                float(dy),
+                float(dz),
+                float(droll),
+                float(dpitch),
+                float(dyaw),
+                frame_id=frame_id,
+            ),
+        )
 
-            q = (
-                float(target.orientation.x),
-                float(target.orientation.y),
-                float(target.orientation.z),
-                float(target.orientation.w),
-            )
-            if abs(droll) > 1e-9:
-                half = float(droll) * 0.5
-                q = _quat_mul((math.sin(half), 0.0, 0.0, math.cos(half)), q)
-            if abs(dpitch) > 1e-9:
-                half = float(dpitch) * 0.5
-                q = _quat_mul((0.0, math.sin(half), 0.0, math.cos(half)), q)
-            if abs(dyaw) > 1e-9:
-                half = float(dyaw) * 0.5
-                q = _quat_mul((0.0, 0.0, math.sin(half), math.cos(half)), q)
-            (
-                target.orientation.x,
-                target.orientation.y,
-                target.orientation.z,
-                target.orientation.w,
-            ) = q
-        self._head_target_stamp = time.perf_counter()
-
-        def _publish() -> None:
-            from geometry_msgs.msg import Pose
-
-            out = Pose()
-            out.position = target.position
-            out.orientation = target.orientation
-            self._iface.send_head_target(out)
-
-        self._bg("head-relative", _publish)
+    def send_head_velocity(
+        self,
+        linear: tuple[float, float, float],
+        angular: tuple[float, float, float],
+        *,
+        frame: str | None = None,
+    ) -> None:
+        """Publish head Cartesian velocity via ``head_target/twist`` or ``/twist/stamped``."""
+        if self._iface is None:
+            return
+        frame_id = ""
+        if frame is not None and frame.strip().lower() != self.twist_frame.lower():
+            frame_id = self._resolve_head_frame_id(frame)
+        try:
+            with self._lock:
+                if frame_id:
+                    self._iface.send_head_velocity(linear, angular, frame_id=frame_id)
+                else:
+                    self._iface.send_head_velocity(linear, angular)
+        except Exception as exc:
+            print(f"ros2-ui: head velocity failed: {exc}")
 
     def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
         """Publish chassis Twist on ``cmd_vel`` (call from the UI thread each frame)."""
@@ -807,6 +881,14 @@ class Ros2ControlBackend:
                 self._cmd_vel_pub.publish(msg)
         except Exception as exc:
             print(f"ros2-ui: cmd_vel publish failed: {exc}")
+
+    def _resolve_arm_frame_id(self, side: str, frame: str | None) -> str:
+        name = (frame or "Base").strip().lower()
+        if name in ("ee", "tool", "tcp"):
+            return self._ee_frames.get(side) or f"{side}_eef"
+        if name in ("world", "global", "odom"):
+            return self._world_frame
+        return self._base_frame
 
     def send_arm_relative(
         self,
@@ -829,13 +911,7 @@ class Ros2ControlBackend:
         handler = self.arm_handler(side)
         if handler is None:
             return
-        name = (frame or "Base").strip().lower()
-        if name in ("ee", "tool", "tcp"):
-            frame_id = self._ee_frames.get(side) or f"{side}_eef"
-        elif name in ("world", "global", "odom"):
-            frame_id = self._world_frame
-        else:
-            frame_id = self._base_frame
+        frame_id = self._resolve_arm_frame_id(side, frame)
         self._bg(
             f"arm-relative-{side}",
             lambda: handler.send_relative(
@@ -854,14 +930,29 @@ class Ros2ControlBackend:
         side: str,
         linear: tuple[float, float, float],
         angular: tuple[float, float, float],
+        *,
+        frame: str | None = None,
     ) -> None:
-        """Publish arm Cartesian twist (zero-latch on stop; not used for jog)."""
+        """Publish arm Cartesian velocity via ``*/twist`` or ``*/twist/stamped``.
+
+        When ``frame`` is ``None`` (e.g. zero-latch on stop) or matches
+        ``self.twist_frame`` (controller base frame), publishes unstamped
+        ``Twist`` on ``<side>_target/twist``. Otherwise resolves ``frame``
+        (``Base``, ``EE``, ``World``) to a TF ``frame_id`` and publishes
+        ``TwistStamped`` on ``<side>_target/twist/stamped``.
+        """
         handler = self.arm_handler(side)
         if handler is None:
             return
+        frame_id = ""
+        if frame is not None and frame.strip().lower() != self.twist_frame.lower():
+            frame_id = self._resolve_arm_frame_id(side, frame)
         try:
             with self._lock:
-                handler.send_velocity(linear, angular)
+                if frame_id:
+                    handler.send_velocity(linear, angular, frame_id=frame_id)
+                else:
+                    handler.send_velocity(linear, angular)
         except Exception as exc:
             print(f"ros2-ui: {side} arm velocity failed: {exc}")
 

@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any
 
+from fasim_motrix import log
 from fasim_motrix.ui_ros2_backend import (
     FSM_HOLD,
     FSM_HOME,
@@ -59,7 +60,21 @@ def _teleop_category(target: str | None) -> str:
         return "chassis"
     if target in (TELEOP_LEFT_ARM, TELEOP_RIGHT_ARM):
         return "arm"
+    if target == TELEOP_BODY:
+        return "body"
+    if target == TELEOP_HEAD:
+        return "head"
     return "other"
+
+
+def _teleop_frame_options(target: str | None) -> tuple[str, ...]:
+    if target in (TELEOP_LEFT_ARM, TELEOP_RIGHT_ARM):
+        return ("Base", "EE", "World")
+    if target == TELEOP_BODY:
+        return ("Base", "Body", "World")
+    if target == TELEOP_HEAD:
+        return ("Base", "Head", "World")
+    return ()
 
 
 def _fsm_action_options(ready: bool, fsm: int | None) -> tuple[str, ...]:
@@ -81,21 +96,13 @@ def _wbc_should_rebuild(*, show_wbc: bool, widgets_mounted: bool) -> bool:
 
 _TELEOP_CHASSIS_LIN = 0.35  # m/s
 _TELEOP_CHASSIS_ANG = 0.6  # rad/s
-# Arm: Base frame uses the non-stamped Twist velocity interface; EE/World use
-# stamped relative targets and let the controller resolve the frame via TF.
-_TELEOP_ARM_STEP = 0.02  # m per jog (stamped relative)
-_TELEOP_ARM_ANG_STEP = 0.03  # rad per jog (stamped relative)
-_TELEOP_ARM_PERIOD = 0.05  # s
-_TELEOP_ARM_LIN = _TELEOP_ARM_STEP / _TELEOP_ARM_PERIOD  # 0.4 m/s
-_TELEOP_ARM_ANG = _TELEOP_ARM_ANG_STEP / _TELEOP_ARM_PERIOD  # 0.6 rad/s
-# Body takes relative jog targets (not velocities): 0.02 m per 50 ms ≈ 0.4 m/s.
-_TELEOP_BODY_STEP = 0.02  # m per jog
-_TELEOP_BODY_ANG_STEP = 0.03  # rad per jog
-_TELEOP_BODY_PERIOD = 0.05  # s
-# Head target is absolute: small 0.16 m/s / 0.3 rad/s jog steps.
-_TELEOP_HEAD_STEP = 0.008  # m per jog
-_TELEOP_HEAD_ANG_STEP = 0.015  # rad per jog
-_TELEOP_HEAD_PERIOD = 0.05  # s
+# Arm / Body / Head: controller base frame uses Twist (*/twist); other frames use TwistStamped (*/twist/stamped).
+_TELEOP_ARM_LIN = 0.4  # m/s
+_TELEOP_ARM_ANG = 0.6  # rad/s
+_TELEOP_BODY_LIN = 0.4  # m/s
+_TELEOP_BODY_ANG = 0.6  # rad/s
+_TELEOP_HEAD_LIN = 0.16  # m/s
+_TELEOP_HEAD_ANG = 0.3  # rad/s
 # Keys that drive teleop — also suppress Control-tab clicks while held so egui
 # focus / post-rebuild false ``is_clicked`` cannot fire FSM switches mid-drive.
 _TELEOP_MOVE_KEYS = ("w", "a", "s", "d", "up", "down", "left", "right")
@@ -332,13 +339,15 @@ def build_ros2_control_tab():
             is_arm = target in (TELEOP_LEFT_ARM, TELEOP_RIGHT_ARM)
             is_chassis = target == TELEOP_CHASSIS
 
-            if is_arm:
+            frame_opts = _teleop_frame_options(target)
+            if frame_opts:
                 frame = str(ui_state.get("teleop_frame") or "Base")
-                if frame not in ("Base", "EE", "World"):
+                if frame not in frame_opts:
                     frame = "Base"
+                    ui_state["teleop_frame"] = frame
                 handles["teleop_frame"] = ui.Select(
-                    "Arm frame",
-                    options=["Base", "EE", "World"],
+                    "Frame",
+                    options=list(frame_opts),
                     value=frame,
                 )
 
@@ -411,7 +420,7 @@ class Ros2ControlPanelAttach:
         namespace: str = "",
         setup_bash: Any = None,
         handles: dict[str, Any],
-        render,
+        render: Any = None,
         frames: dict[str, Any],
         ui_state: dict[str, Any],
         chassis_enabled: bool = False,
@@ -420,6 +429,8 @@ class Ros2ControlPanelAttach:
         base_frame: str = "base_footprint",
         left_ee_frame: str = "",
         right_ee_frame: str = "",
+        body_frame: str = "",
+        head_frame: str = "",
         joint_limits: dict[str, tuple[float, float]] | None = None,
     ) -> None:
         self._handles = handles
@@ -434,6 +445,8 @@ class Ros2ControlPanelAttach:
         self._base_frame = str(base_frame or "base_footprint")
         self._left_ee_frame = str(left_ee_frame or "")
         self._right_ee_frame = str(right_ee_frame or "")
+        self._body_frame = str(body_frame or "")
+        self._head_frame = str(head_frame or "")
         self._joint_limits = dict(joint_limits or {})
         self._ui["chassis_enabled"] = self._chassis_enabled
         self.panel: Ros2ControlPanel | None = None
@@ -446,7 +459,7 @@ class Ros2ControlPanelAttach:
         # The initial Frame builders already declared the loading placeholders.
         # Do not rebuild them here: those direct rebuilds could land after the
         # panel's first poll and put a frame back into its loading state.
-        print("ros2-ui: connecting ROS2RobotInterface in background…")
+        log.debug("ros2-ui", "connecting ROS2RobotInterface in background…")
         self._thread = threading.Thread(
             target=self._connect_worker,
             name="fasim-motrix-ros2-ui-connect",
@@ -465,6 +478,8 @@ class Ros2ControlPanelAttach:
                 base_frame=self._base_frame,
                 left_ee_frame=self._left_ee_frame,
                 right_ee_frame=self._right_ee_frame,
+                body_frame=self._body_frame,
+                head_frame=self._head_frame,
                 joint_limits=self._joint_limits,
             )
             with self._lock:
@@ -479,7 +494,12 @@ class Ros2ControlPanelAttach:
             with self._lock:
                 self._done = True
 
+    def bind_render(self, render: Any) -> None:
+        self._render = render
+
     def poll(self) -> None:
+        if self._render is None:
+            return
         if self.panel is not None:
             self.panel.poll()
             return
@@ -595,9 +615,6 @@ class Ros2ControlPanel:
         self._ee_pct_echo: dict[str, str] = {}
         self._teleop_syncing = False
         self._teleop_was_moving = False
-        self._body_last_pub = 0.0
-        self._head_last_pub = 0.0
-        self._arm_last_pub = {"left": 0.0, "right": 0.0}
         # After Frame rebuild, egui can report a false button click under the cursor.
         self._suppress_clicks_frames = 0
         # Keep swallowing UI clicks briefly after WASD release (false click → layout hitch).
@@ -621,11 +638,7 @@ class Ros2ControlPanel:
         """Zero latched cmd_vel / twist. ``target=None`` clears every channel."""
         was_moving = self._teleop_was_moving
         self._teleop_was_moving = False
-        self._body_last_pub = 0.0
-        self._head_last_pub = 0.0
-        for side in ("left", "right"):
-            self._arm_last_pub[side] = 0.0
-        # Idle FSM clicks used to publish three zero twists through rclpy for
+        # Idle FSM clicks used to publish zero twists through rclpy for
         # nothing; that contended the ROS lock at exactly the switch moment.
         if not was_moving and target is None:
             return
@@ -636,6 +649,10 @@ class Ros2ControlPanel:
             self._backend.send_arm_velocity("left", zero, zero)
         if target is None or target == TELEOP_RIGHT_ARM:
             self._backend.send_arm_velocity("right", zero, zero)
+        if target is None or target == TELEOP_BODY:
+            self._backend.send_body_velocity(zero, zero)
+        if target is None or target == TELEOP_HEAD:
+            self._backend.send_head_velocity(zero, zero)
 
     def _input_key_down(self, key: str) -> bool:
         inp = getattr(self._render, "input", None)
@@ -897,7 +914,7 @@ class Ros2ControlPanel:
             and frame_sel.is_changed()
             and frame_sel.value
         ):
-            self._stop_teleop()  # drop a Base-frame velocity latch on switch
+            self._stop_teleop()  # drop velocity latch on frame switch
             self._ui["teleop_frame"] = str(frame_sel.value)
             print(f"ros2-ui: arm frame -> {frame_sel.value}")
         frame = str(self._ui.get("teleop_frame") or "Base")
@@ -960,20 +977,32 @@ class Ros2ControlPanel:
 
         moving = any((forward, back, left, right, turn_l, turn_r, up, down))
 
-        def _rot_axes(lin_step: float, ang_step: float):
-            """Return (dz, dpitch, droll, dyaw) for the selected arrow mode."""
+        def _twist_axes(lin_speed: float, ang_speed: float):
+            """Return (linear, angular) velocity tuples for the selected arrow mode."""
             if pitch_roll:
                 return (
-                    0.0,
-                    ang_step * (up - down),
-                    ang_step * (turn_l - turn_r),
-                    0.0,
+                    (
+                        lin_speed * (forward - back),
+                        lin_speed * (left - right),
+                        0.0,
+                    ),
+                    (
+                        ang_speed * (turn_l - turn_r),
+                        ang_speed * (up - down),
+                        0.0,
+                    ),
                 )
             return (
-                lin_step * (up - down),
-                0.0,
-                0.0,
-                ang_step * (turn_l - turn_r),
+                (
+                    lin_speed * (forward - back),
+                    lin_speed * (left - right),
+                    lin_speed * (up - down),
+                ),
+                (
+                    0.0,
+                    0.0,
+                    ang_speed * (turn_l - turn_r),
+                ),
             )
 
         # Publish only while moving (and one zero edge on release) — idle zero spam
@@ -987,82 +1016,14 @@ class Ros2ControlPanel:
                 )
             elif target in (TELEOP_LEFT_ARM, TELEOP_RIGHT_ARM):
                 side = "left" if target == TELEOP_LEFT_ARM else "right"
-                now = time.perf_counter()
-                controller_frame = str(
-                    getattr(self._backend, "twist_frame", "Base")
-                )
-                if frame.strip().lower() == controller_frame.lower():
-                    # Base frame == controller frame: no TF needed, use the
-                    # non-stamped Twist velocity latch (smoother than jog steps).
-                    if pitch_roll:
-                        linear = (
-                            _TELEOP_ARM_LIN * (forward - back),
-                            _TELEOP_ARM_LIN * (left - right),
-                            0.0,
-                        )
-                        angular = (
-                            _TELEOP_ARM_ANG * (turn_l - turn_r),
-                            _TELEOP_ARM_ANG * (up - down),
-                            0.0,
-                        )
-                    else:
-                        linear = (
-                            _TELEOP_ARM_LIN * (forward - back),
-                            _TELEOP_ARM_LIN * (left - right),
-                            _TELEOP_ARM_LIN * (up - down),
-                        )
-                        angular = (
-                            0.0,
-                            0.0,
-                            _TELEOP_ARM_ANG * (turn_l - turn_r),
-                        )
-                    backend.send_arm_velocity(side, linear, angular)
-                    self._arm_last_pub[side] = now
-                elif now - self._arm_last_pub[side] >= _TELEOP_ARM_PERIOD:
-                    self._arm_last_pub[side] = now
-                    dz, dpitch, droll, dyaw = _rot_axes(
-                        _TELEOP_ARM_STEP, _TELEOP_ARM_ANG_STEP
-                    )
-                    backend.send_arm_relative(
-                        side,
-                        _TELEOP_ARM_STEP * (forward - back),
-                        _TELEOP_ARM_STEP * (left - right),
-                        dz,
-                        dyaw=dyaw,
-                        droll=droll,
-                        dpitch=dpitch,
-                        frame=frame,
-                    )
+                linear, angular = _twist_axes(_TELEOP_ARM_LIN, _TELEOP_ARM_ANG)
+                backend.send_arm_velocity(side, linear, angular, frame=frame)
             elif target == TELEOP_BODY:
-                now = time.perf_counter()
-                if now - self._body_last_pub >= _TELEOP_BODY_PERIOD:
-                    self._body_last_pub = now
-                    dz, dpitch, droll, dyaw = _rot_axes(
-                        _TELEOP_BODY_STEP, _TELEOP_BODY_ANG_STEP
-                    )
-                    backend.send_body_relative(
-                        _TELEOP_BODY_STEP * (forward - back),
-                        _TELEOP_BODY_STEP * (left - right),
-                        dz,
-                        dyaw=dyaw,
-                        droll=droll,
-                        dpitch=dpitch,
-                    )
+                linear, angular = _twist_axes(_TELEOP_BODY_LIN, _TELEOP_BODY_ANG)
+                backend.send_body_velocity(linear, angular, frame=frame)
             elif target == TELEOP_HEAD:
-                now = time.perf_counter()
-                if now - self._head_last_pub >= _TELEOP_HEAD_PERIOD:
-                    self._head_last_pub = now
-                    dz, dpitch, droll, dyaw = _rot_axes(
-                        _TELEOP_HEAD_STEP, _TELEOP_HEAD_ANG_STEP
-                    )
-                    backend.send_head_relative(
-                        _TELEOP_HEAD_STEP * (forward - back),
-                        _TELEOP_HEAD_STEP * (left - right),
-                        dz,
-                        dyaw=dyaw,
-                        droll=droll,
-                        dpitch=dpitch,
-                    )
+                linear, angular = _twist_axes(_TELEOP_HEAD_LIN, _TELEOP_HEAD_ANG)
+                backend.send_head_velocity(linear, angular, frame=frame)
             self._teleop_was_moving = True
         elif self._teleop_was_moving:
             self._stop_teleop(target)

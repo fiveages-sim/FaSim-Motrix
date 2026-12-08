@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 
-from fasim_motrix.camera import orbit_from_lookat
+from pathlib import Path
+
+from fasim_motrix.camera import orbit_from_lookat, read_isaac_perspective_camera
 
 
 def test_orbit_reconstructs_eye():
@@ -22,3 +24,38 @@ def test_orbit_reconstructs_eye():
     assert math.isclose(px, pos[0], abs_tol=1e-9)
     assert math.isclose(py, pos[1], abs_tol=1e-9)
     assert math.isclose(pz, pos[2], abs_tol=1e-9)
+
+
+def test_read_isaac_perspective_camera_reads_root_layer_without_opening_payloads(
+    tmp_path: Path, capfd
+) -> None:
+    usd_path = tmp_path / "scene.usda"
+    usd_path.write_text(
+        """#usda 1.0
+(
+    customLayerData = {
+        dictionary cameraSettings = {
+            dictionary Perspective = {
+                double3 position = (1.5, 2.5, 3.5)
+                double3 target = (0.0, 0.5, 1.0)
+            }
+        }
+    }
+    defaultPrim = "World"
+)
+def Xform "World"
+{
+    def "MissingProp" (
+        prepend payload = @https://invalid.example/missing_asset.usd@
+    )
+    {
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    cam = read_isaac_perspective_camera(usd_path)
+    captured = capfd.readouterr()
+    assert cam == ((1.5, 2.5, 3.5), (0.0, 0.5, 1.0))
+    assert "Could not open asset" not in captured.err

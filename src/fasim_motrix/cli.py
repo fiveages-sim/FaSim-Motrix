@@ -85,6 +85,14 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
         choices=("", "demo", "split_body", "full_body"),
         help=f"emit mode (default: profile {profile.ros2.mode})",
     )
+    parser.add_argument(
+        "--ros2-info-file",
+        default="",
+        help=(
+            "Override OCS2 .info basename (e.g. fixed_base_tcp). "
+            "Default reads USD ROS2ControlLaunch inputs:infoFile or profile."
+        ),
+    )
     parser.add_argument("--ros2-simple-position", action="store_true")
     parser.add_argument("--ros2-no-companions", action="store_true")
     parser.add_argument("--ros2-no-atm", action="store_true")
@@ -108,6 +116,15 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
             "Scene camera for a PiP overlay (repeat up to 3 times). "
             "Default preference: left_hand_camera, head_camera_left, right_hand_camera. "
             "Switch live in the Cameras side panel."
+        ),
+    )
+    parser.add_argument(
+        "--camera-resolution",
+        default="",
+        metavar="WxH",
+        help=(
+            "Override sensor camera resolution as WxH (e.g. 640x480). "
+            "Default aligns to USD RenderProduct / aperture."
         ),
     )
     parser.add_argument(
