@@ -447,6 +447,8 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             model,
             data,
             ros2_profile=profile.ros2,
+            usd_path=usd_path,
+            robot_prim_name=profile.robot_prim_name,
             frames_out=ros2_task_frames,
             joint_limits_out=ros2_joint_limits,
         )

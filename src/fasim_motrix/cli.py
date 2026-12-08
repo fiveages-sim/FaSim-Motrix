@@ -85,6 +85,14 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
         choices=("", "demo", "split_body", "full_body"),
         help=f"emit mode (default: profile {profile.ros2.mode})",
     )
+    parser.add_argument(
+        "--ros2-info-file",
+        default="",
+        help=(
+            "Override OCS2 .info basename (e.g. fixed_base_tcp). "
+            "Default reads USD ROS2ControlLaunch inputs:infoFile or profile."
+        ),
+    )
     parser.add_argument("--ros2-simple-position", action="store_true")
     parser.add_argument("--ros2-no-companions", action="store_true")
     parser.add_argument("--ros2-no-atm", action="store_true")

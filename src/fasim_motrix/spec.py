@@ -17,6 +17,11 @@ class PrepareOptions:
     # Bake Material.inputs:* -> Shader.inputs:* connections (Dex1 / Slamtec).
     bake_material_inputs: bool = True
     fix_mesh_collisions: bool = True
+    # How to remap USD ``physics:approximation = "sdf"`` for Motrix compatibility:
+    # "convexDecomposition" (preserves concavities & collides with convexHull/primitives),
+    # "convexHull" (single convex hull), or "keep" (leave as "sdf").
+    sdf_approximation: str = "convexDecomposition"
+    simplify_small_convex_decomposition: float = 0.0
     hide_wheel_collision_visuals: bool = True
     import_usd_cameras: bool = True
     # Motrix otherwise derives near clip from scene bounds; zooming the system

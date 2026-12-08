@@ -131,9 +131,42 @@ def layer_unresolved_deps(local: Path) -> list[str]:
     return list(unresolved) + [str(a) for a in assets]
 
 
+_BUILTIN_MDLS = frozenset(
+    {
+        "omnipbr.mdl",
+        "omnipbr_opacity.mdl",
+        "omniglass.mdl",
+        "omniglass_opacity.mdl",
+        "omnisurface.mdl",
+        "omnisurfacelite.mdl",
+        "omnihair.mdl",
+        "omniemissive.mdl",
+        "usdpreviewsurface.mdl",
+        "aperturepbr_opacity.mdl",
+        "aperturepbr_translucent.mdl",
+        "pbr_clearcoat.mdl",
+    }
+)
+
+
+def _mdl_texture_deps(mdl_path: Path) -> list[str]:
+    """Return relative/file texture paths referenced inside an MDL file."""
+    import re
+
+    try:
+        text = mdl_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    return [
+        match
+        for match in re.findall(r'texture_(?:2d|3d|cube|ptex)\(\s*"([^"]+)"', text)
+        if match and not match.startswith("::")
+    ]
+
+
 def dep_to_cache_url(dep_s: str, local: Path, cache_dir: Path, host: str) -> str | None:
     raw = dep_s.replace("\\", "/")
-    if raw.endswith(".mdl") or raw == "OmniPBR.mdl" or raw.endswith("/OmniPBR.mdl"):
+    if Path(raw).name.lower() in _BUILTIN_MDLS:
         return None
     lower = raw.lower()
     if lower.endswith("/newton/enabled.usda") or lower.endswith("/mujoco/enabled.usda"):
@@ -172,10 +205,17 @@ def download_isaac_asset_tree(root_url: str, cache_dir: Path) -> Path | None:
         if not local.exists() and not http_download(url, local):
             failed += 1
             continue
-        if not local.exists() or local.suffix.lower() not in _USD_SUFFIXES:
+        if not local.exists():
+            continue
+        suffix = local.suffix.lower()
+        if suffix == ".mdl":
+            deps = _mdl_texture_deps(local)
+        elif suffix in _USD_SUFFIXES:
+            deps = layer_unresolved_deps(local)
+        else:
             continue
 
-        for dep_s in layer_unresolved_deps(local):
+        for dep_s in deps:
             next_url = dep_to_cache_url(dep_s, local, cache_dir, host)
             if next_url:
                 queue.append(next_url)

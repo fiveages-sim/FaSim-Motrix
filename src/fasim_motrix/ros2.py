@@ -39,8 +39,9 @@ def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
         "-c",
         "unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH; "
         "export PATH=/usr/bin:/bin; "
+        + f'source /opt/ros/jazzy/setup.bash && source "{setup}" && '
         + py_export
-        + f'source /opt/ros/jazzy/setup.bash && source "{setup}" && {inner}',
+        + inner,
     ]
 
 
@@ -95,7 +96,54 @@ def ensure_motrix_ros2_control_importable() -> None:
         ) from exc
 
 
+def _infer_ee_type_from_registry(model) -> str:
+    """Match the active hand against eef_control_registry side templates.
+
+    Isaac launches select the EEF type explicitly and compose controllers from
+    this registry; FaSim has no launch type, so match the template's joint list
+    against the loaded model instead of keeping a hard-coded type whitelist.
+    """
+    try:
+        import yaml
+        from ament_index_python.packages import get_package_share_directory
+
+        root = Path(get_package_share_directory("robot_common_launch"))
+        registry = yaml.safe_load(
+            (root / "config" / "eef_control_registry.yaml").read_text()
+        ) or {}
+    except Exception:
+        return ""
+    names = {str(n).rsplit("/", 1)[-1] for n in model.joint_names}
+    for key, entry in registry.items():
+        if str(key).startswith("_") or not isinstance(entry, dict):
+            continue
+        template = entry.get("template")
+        package = entry.get("package")
+        if not template or not package:
+            continue
+        try:
+            base = Path(get_package_share_directory(str(package)))
+            text = (base / template).read_text().replace("{side_}", "left_").replace("{side}", "left")
+            data = yaml.safe_load(text) or {}
+        except Exception:
+            continue
+        joints = []
+        for value in data.values():
+            if not isinstance(value, dict):
+                continue
+            params = value.get("ros__parameters") or {}
+            joints = [str(j) for j in (params.get("joints") or [])]
+            if joints:
+                break
+        if joints and all(j in names for j in joints):
+            return str(key)
+    return ""
+
+
 def infer_ee_type_from_model(model) -> str:
+    inferred = _infer_ee_type_from_registry(model)
+    if inferred:
+        return inferred
     names = " ".join(list(model.joint_names) + list(model.actuator_names)).lower()
     if "ag2f120" in names:
         return "AG2F120S"
@@ -108,6 +156,73 @@ def infer_ee_type_from_model(model) -> str:
     return ""
 
 
+def read_usd_ros2_info_file(
+    usd_path: Path | str | None,
+    *,
+    robot_prim_name: str = "",
+) -> str:
+    """Read authored ``inputs:infoFile`` from ``ROS2ControlLaunch`` in a USD layer.
+
+    Uses ``Sdf.Layer.FindOrOpen`` so local ``inputs:infoFile`` overrides (e.g.
+    ``fixed_base_tcp`` in env `.usda` scenes) are read quickly without opening
+    cloud payloads, even when ``ROS=none`` strips ``ROS_Control`` later.
+    """
+    if usd_path is None:
+        return ""
+    root_path = Path(usd_path)
+    if not root_path.is_file():
+        return ""
+
+    from pxr import Sdf
+
+    def _scan_layer(layer: Sdf.Layer, seen: set[str]) -> list[tuple[str, str]]:
+        layer_id = str(layer.realPath or layer.identifier)
+        if layer_id in seen:
+            return []
+        seen.add(layer_id)
+        hits: list[tuple[str, str]] = []
+
+        def walk(spec) -> None:
+            if spec.name == "ROS2ControlLaunch":
+                attr = spec.attributes.get("inputs:infoFile")
+                val = getattr(attr, "default", None) if attr is not None else None
+                if isinstance(val, str) and val.strip():
+                    hits.append((str(spec.path), val.strip()))
+            for child in spec.nameChildren:
+                walk(child)
+
+        walk(layer.pseudoRoot)
+        if hits:
+            return hits
+        base_dir = Path(layer.realPath).parent if layer.realPath else root_path.parent
+        for sub in layer.subLayerPaths:
+            sub_str = str(sub).strip()
+            if not sub_str or "://" in sub_str:
+                continue
+            sub_path = (base_dir / sub_str).resolve() if not Path(sub_str).is_absolute() else Path(sub_str)
+            if not sub_path.is_file():
+                continue
+            sub_layer = Sdf.Layer.FindOrOpen(str(sub_path))
+            if sub_layer is not None:
+                hits = _scan_layer(sub_layer, seen)
+                if hits:
+                    return hits
+        return []
+
+    root_layer = Sdf.Layer.FindOrOpen(str(root_path))
+    if root_layer is None:
+        return ""
+    matches = _scan_layer(root_layer, set())
+    if not matches:
+        return ""
+    if robot_prim_name:
+        token = f"/{robot_prim_name}/"
+        for prim_path, value in matches:
+            if token in prim_path:
+                return value
+    return matches[0][1]
+
+
 def run_motrix_emit_control(
     *,
     robot: str,
@@ -117,6 +232,7 @@ def run_motrix_emit_control(
     enable_gripper: bool,
     mode: str = "demo",
     simple_position: bool = False,
+    info_file: str = "",
 ) -> dict:
     args = [
         "/usr/bin/python3",
@@ -135,6 +251,9 @@ def run_motrix_emit_control(
         "--simple-position",
         "true" if simple_position else "false",
     ]
+    info_clean = str(info_file or "").strip()
+    if info_clean:
+        args.extend(["--info-file", info_clean])
     src_pkg = setup_bash.parent.parent / "src" / "motrix_ros2_control"
     py_export = ""
     if (src_pkg / "motrix_ros2_control").is_dir():
@@ -144,8 +263,8 @@ def run_motrix_emit_control(
         "-c",
         "unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH; "
         "export PATH=/usr/bin:/bin; "
-        + py_export
         + f'source /opt/ros/jazzy/setup.bash && source "{setup_bash}" && '
+        + py_export
         + subprocess.list2cmdline(args),
     ]
     if _DEBUG:
@@ -459,6 +578,8 @@ def setup_ros2_control(
     data,
     *,
     ros2_profile: Ros2Profile | None = None,
+    usd_path: Path | None = None,
+    robot_prim_name: str = "",
     frames_out: dict[str, str] | None = None,
     joint_limits_out: dict[str, tuple[float, float]] | None = None,
 ):
@@ -502,6 +623,24 @@ def setup_ros2_control(
         # Legacy CR5 smoke-test default when gripper requested without type.
         ee_type = "AG2F90-C"
 
+    cli_info = str(getattr(args, "ros2_info_file", "") or "").strip()
+    usd_info = (
+        ""
+        if cli_info
+        else read_usd_ros2_info_file(usd_path, robot_prim_name=robot_prim_name)
+    )
+    prof_info = str(ros2_profile.info_file or "").strip() if ros2_profile else ""
+    if cli_info:
+        info_file, info_source = cli_info, "cli"
+    elif usd_info:
+        info_file, info_source = usd_info, "usd"
+    elif prof_info:
+        info_file, info_source = prof_info, "profile"
+    else:
+        info_file, info_source = "", ""
+    if info_file:
+        print(f"ros2-control: OCS2 info_file={info_file!r} ({info_source})")
+
     payload = run_motrix_emit_control(
         robot=stem,
         robot_type=ee_type,
@@ -510,6 +649,7 @@ def setup_ros2_control(
         enable_gripper=enable_gripper,
         mode=mode or "demo",
         simple_position=bool(getattr(args, "ros2_simple_position", False)),
+        info_file=info_file,
     )
     if frames_out is not None:
         frames_out.update(

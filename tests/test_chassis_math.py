@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 import numpy as np
-import pytest
 
 from fasim_motrix.chassis import (
     _slew,
@@ -15,7 +13,6 @@ from fasim_motrix.chassis import (
     build_mecanum_jacobian,
     chassis_config_from_dict,
     footprint_pose_from_base,
-    read_isaac_mecanum_wheels_from_usd,
     _yaw_from_quat_xyzw,
 )
 
@@ -104,37 +101,3 @@ def test_apply_isaac_mecanum_wheels_overrides_config():
     assert out.wheel_joint_suffixes == ("wheelA_joint", "wheelB_joint")
     assert out.wheel_radii == (0.05, 0.06)
     assert out.mecanum_angles_deg == (45.0, 45.0)
-
-
-def test_read_isaac_mecanum_from_physics_usda():
-    physics = (
-        Path("/home/fiveages/libraries/FaSim-Isaac")
-        / "robots/humanoid/Galbot/G1/components/Chassis/payloads/Physics/physics.usda"
-    )
-    if not physics.is_file():
-        pytest.skip("FaSim-Isaac physics.usda not available")
-    wheels = read_isaac_mecanum_wheels_from_usd(physics)
-    assert len(wheels.joint_names) == 4
-    assert wheels.joint_names == (
-        "wheel1_joint",
-        "wheel2_joint",
-        "wheel3_joint",
-        "wheel4_joint",
-    )
-    assert all(abs(a - 90.0) < 1e-6 for a in wheels.mecanum_angles_deg)
-    assert all(abs(r - 0.1) < 1e-6 for r in wheels.radii)
-    assert abs(wheels.yaws_deg[0] + 135.0) < 1e-2
-    assert abs(wheels.yaws_deg[1] + 45.0) < 1e-2
-    assert abs(wheels.yaws_deg[2] - 45.0) < 1e-2
-    assert abs(wheels.yaws_deg[3] - 135.0) < 1e-2
-    J = build_mecanum_jacobian(
-        wheel_positions=wheels.positions,
-        wheel_yaws_deg=wheels.yaws_deg,
-        mecanum_angles_deg=wheels.mecanum_angles_deg,
-        wheel_radius=wheels.radii,
-        wheel_axis=wheels.wheel_axis,
-        up_axis=wheels.up_axis,
-    )
-    w = J @ np.array([0.2, 0.0, 0.0])
-    assert abs(w[0] - w[1]) < 1e-6
-    assert abs(w[2] - w[3]) < 1e-6

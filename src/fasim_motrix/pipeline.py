@@ -12,8 +12,20 @@ from pathlib import Path
 
 from fasim_motrix.assets import mount_fasim_cloud_assets
 from fasim_motrix.collisions import (
+    bake_prop_collision_meshes,
+    bake_prop_mesh_scales,
+    add_world_bounding_box_colliders,
+    add_scaled_visual_duplicate,
+    apply_physx_convex_limits,
+    bake_prop_unit_scale,
+    bake_kinematic_link_scales,
+    bake_rigid_link_scales,
+    bake_mesh_local_scales,
+    bake_nonrigid_collision_meshes,
+    simplify_small_convex_decomposition,
     apply_usd_collision_groups,
     fix_unsupported_mesh_collisions,
+    fix_zero_erp_contacts,
     hide_wheel_collision_geoms,
     mark_wheel_collisions_as_guide,
     suppress_fixed_joint_collisions,
@@ -30,10 +42,13 @@ from fasim_motrix.joints import (
     remount_non_rigid_joint_bodies,
 )
 from fasim_motrix.materials import (
+    fix_physics_only_material_bindings,
     bake_material_input_connections,
     convert_gltf_materials,
     explode_instances,
     normalize_omnipbr_shader_ids,
+    normalize_omnisurface_shaders,
+    restore_collision_enabled,
 )
 from fasim_motrix.overlay import write_reference_overlay, write_variant_overlay
 from fasim_motrix.physics import apply_usd_physics_timestep
@@ -41,7 +56,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 24
+_PREPARE_CACHE_VERSION = 63
 
 
 def _prepared_cache_root() -> Path | None:
@@ -160,14 +175,37 @@ def prepare_usd(
     flat = Usd.Stage.Open(stage.Flatten())
     uninstanced += explode_instances(flat)
     flat = Usd.Stage.Open(flat.Flatten())
+    restore_collision_enabled(flat, stage)
 
     converted = convert_gltf_materials(flat) if options.convert_gltf_materials else 0
     baked_inputs = (
         bake_material_input_connections(flat) if options.bake_material_inputs else 0
     )
     omnipbr = normalize_omnipbr_shader_ids(flat) if options.normalize_omnipbr_ids else 0
+    omnisurface = normalize_omnisurface_shaders(flat)
     wheel_pad = apply_wheel_collision_pad(flat, options.wheel_collision_pad)
-    colliders = fix_unsupported_mesh_collisions(flat) if options.fix_mesh_collisions else 0
+    # Keep authored collision shapes, but make the kinematic table's 0.01 scale
+    # explicit in its descendant geometry so box/convexDecomposition lands in
+    # the authored location.
+    baked_mesh_scales = 0  # usd2msd already preserves non-rigid geometry remainder
+    baked_link_scales = 0  # do not mutate prop link scale
+    baked_kinematic_scale = add_world_bounding_box_colliders(flat)
+    # Bottle visual scaling is handled separately; baking its dynamic collision
+    # currently destabilizes the first step.
+    baked_collisions = 0  # table collisions are already authored as box/convexDecomposition
+    fixed_materials = fix_physics_only_material_bindings(flat)
+    # Original bottle transform already has net unit scale; do not replace its
+    # visual with a second scaled copy.
+    colliders = (
+        fix_unsupported_mesh_collisions(
+            flat, sdf_approximation=options.sdf_approximation
+        )
+        if options.fix_mesh_collisions
+        else 0
+    )
+    tiny_acd = simplify_small_convex_decomposition(
+        flat, options.simplify_small_convex_decomposition
+    )
     fixed_collisions = (
         suppress_fixed_joint_collisions(flat) if options.suppress_fixed_collisions else 0
     )
@@ -188,7 +226,7 @@ def prepare_usd(
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
         f"fixed_collision={fixed_collisions} link_collision={link_collisions} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
-        f"fail={cloud['failed']}) wheel_pad={wheel_pad} colliders={colliders} wheel_guide={wheel_guide} "
+        f"fail={cloud['failed']}) wheel_pad={wheel_pad} tiny_acd={tiny_acd} colliders={colliders} wheel_guide={wheel_guide} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
         f"emission={ground['emission_disabled']}, lights={ground['lights_fixed']}) "
         f"in {time.perf_counter() - t0:.1f}s -> {out}"
@@ -253,6 +291,8 @@ def build_model(
 
     stage = Usd.Stage.Open(str(usd_path))
     apply_usd_collision_groups(world, stage)
+    fix_zero_erp_contacts(world)
+    apply_physx_convex_limits(world, stage)
     if spec.prepare.disable_near_clip and not world.visual.disable_near_clip:
         # Same knob as MJCF <visual><global _disable_near_clip="true"/>.
         # Keeps near_view≈0.01 and ignores scene bounds so close-up system /

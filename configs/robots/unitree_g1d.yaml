@@ -68,3 +68,5 @@ chassis:
   linear_accel: 1.2
   angular_accel: 2.0
   cmd_tau: 0.12
+prepare:
+  simplify_small_convex_decomposition: 0.05

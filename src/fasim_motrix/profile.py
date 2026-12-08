@@ -27,6 +27,7 @@ class Ros2Profile:
     enable_gripper: bool | str = "auto"
     default_joints: list[str] = field(default_factory=list)
     gripper_joint: str = "gripper_joint"
+    info_file: str = ""
 
 
 @dataclass
@@ -53,6 +54,8 @@ class RobotProfile:
     # Named initial joint positions (e.g. waist lift height) applied at startup.
     initial_joint_positions: dict[str, float] = field(default_factory=dict)
     wheel_collision_pad: float = 0.0
+    sdf_approximation: str = "convexDecomposition"
+    simplify_small_convex_decomposition: float = 0.0
     disable_self_collision_links: tuple[str, ...] = ()
     suppress_fixed_collisions: bool = False
     suppress_link_collisions: tuple[str, ...] = ()
@@ -77,8 +80,10 @@ class RobotProfile:
             physics_hz=self.physics_hz,
             prepare=PrepareOptions(
                 wheel_collision_pad=self.wheel_collision_pad,
+                sdf_approximation=self.sdf_approximation,
                 suppress_fixed_collisions=self.suppress_fixed_collisions,
                 suppress_link_collisions=tuple(self.suppress_link_collisions),
+                simplify_small_convex_decomposition=self.simplify_small_convex_decomposition,
             ),
             wheel_velocity_joints=(
                 tuple(self.chassis.wheel_joint_suffixes)
@@ -112,6 +117,7 @@ def _parse_ros2(raw: dict[str, Any] | None) -> Ros2Profile:
         enable_gripper=enable,
         default_joints=[str(j) for j in (raw.get("default_joints") or [])],
         gripper_joint=str(raw.get("gripper_joint") or "gripper_joint"),
+        info_file=str(raw.get("info_file") or ""),
     )
 
 
@@ -157,6 +163,16 @@ def profile_from_dict(data: dict[str, Any], *, source_path: Path | None = None) 
         },
         wheel_collision_pad=float(
             (data.get("prepare") or {}).get("wheel_collision_pad") or 0.0
+        ),
+        sdf_approximation=str(
+            (data.get("prepare") or {}).get("sdf_approximation")
+            or "convexDecomposition"
+        ),
+        simplify_small_convex_decomposition=float(
+            (data.get("prepare") or {}).get(
+                "simplify_small_convex_decomposition"
+            )
+            or 0.0
         ),
         disable_self_collision_links=tuple(
             str(v)
