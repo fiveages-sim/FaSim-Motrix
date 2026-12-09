@@ -142,9 +142,10 @@ def scene_needs_infinite_ground(usd_path: Path, *, stage=None) -> bool:
         stage = Usd.Stage.Open(str(usd_path))
     if stage is None:
         return False
-    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
-        path = str(prim.GetPath())
-        if "GroundPlane/CollisionPlane" in path or path.endswith("/Environment/Geometry"):
+    # Traverse inactive prims too: fix_isaac_grid_ground deactivates CollisionPlane during prepare.
+    for prim in Usd.PrimRange(stage.GetPseudoRoot(), Usd.PrimAllPrimsPredicate):
+        path_l = str(prim.GetPath()).lower()
+        if "groundplane/collisionplane" in path_l or path_l.endswith("/environment/geometry"):
             return True
     return False
 

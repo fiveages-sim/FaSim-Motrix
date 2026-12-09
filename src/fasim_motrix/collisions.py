@@ -864,22 +864,45 @@ def apply_physx_convex_limits(world, stage) -> int:
     return len(values)
 
 
+def _default_impedance_contact_model(msd):
+    """Build Motrix's MuJoCo-style compliant contact model for inelastic collisions."""
+    sd = msd.StiffnessDamping()
+    sd.k = 2500.0
+    sd.d = 100.0
+    imp = msd.Impedance()
+    imp.d0 = 0.9
+    imp.dmax = 0.95
+    imp.width = 0.001
+    imp.middle = 0.5
+    imp.power = 2.0
+    isp = msd.ImpedanceSpring()
+    isp.spring = sd
+    isp.impedance = imp
+    return msd.ConstraintForceModel.impedance(isp)
+
+
 def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
-    """Ensure ``ConstraintForceModel.hard`` contacts have positive ``erp``.
+    """Repair ``usd2msd`` zero-ERP ``ConstraintForceModel.hard`` contacts.
 
     ``usd2msd`` converts any USD collider with an authored ``physics:restitution``
     (and no compliant-contact stiffness) into ``ConstraintForceModel.hard(restitution, 0)``.
-    With ``erp = 0``, contact penetration is never corrected by Baumgarte
-    stabilization, so resting rigid bodies gradually sink through tables/floors.
+    With ``erp = 0``, resting rigid bodies slowly sink through floors/tables; on the
+    other hand, forcing Baumgarte ``Hard(0, erp=0.2)`` onto zero-restitution multi-body
+    stacks (like zero-clearance stacked crates) causes explosive depenetration impulses.
+
+    For inelastic contacts (``bounciness <= 0``), convert to Motrix's native
+    ``ConstraintForceModel.impedance`` spring-damper model.  For elastic contacts
+    (``bounciness > 0``), keep ``ConstraintForceModel.hard`` with positive ``erp``.
     """
     import motrixsim.msd as msd
 
     from fasim_motrix.joints import iter_links
 
-    fixed = 0
+    fixed_imp = 0
+    fixed_hard = 0
 
     def _patch_geom(geom) -> None:
-        nonlocal fixed
+        nonlocal fixed_imp, fixed_hard
         pm = geom.physics_material
         cm = pm.contact_model
         if getattr(cm, "variant", None) != "hard":
@@ -888,9 +911,13 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
         if float(val.get("erp", 0.0)) > 0.0:
             return
         bounciness = float(val.get("bounciness", 0.0))
-        pm.contact_model = msd.ConstraintForceModel.hard(bounciness, float(erp))
+        if bounciness <= 0.0:
+            pm.contact_model = _default_impedance_contact_model(msd)
+            fixed_imp += 1
+        else:
+            pm.contact_model = msd.ConstraintForceModel.hard(bounciness, float(erp))
+            fixed_hard += 1
         geom.physics_material = pm
-        fixed += 1
 
     for geom in world.hierarchy.geoms or []:
         _patch_geom(geom)
@@ -898,8 +925,12 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
         for link in iter_links(body.link):
             for geom in link.geoms or []:
                 _patch_geom(geom)
+    fixed = fixed_imp + fixed_hard
     if fixed:
-        log.detail("collision", f"hard contact erp 0 -> {erp:g} on {fixed} geom(s)")
+        log.detail(
+            "collision",
+            f"zero-erp hard contacts -> impedance={fixed_imp}, hard(erp={erp:g})={fixed_hard}",
+        )
     return fixed
 
 
@@ -1524,6 +1555,26 @@ def cache_coacd_convex_decompositions(
     return stats
 
 
+def _mesh_scaled_bounds_and_volume(verts, tris, scale) -> tuple[float, float, float]:
+    """Return ``(min_extent, max_extent, abs_signed_volume)`` in meters."""
+    import numpy as np
+
+    pts_m = np.asarray(verts, dtype=np.float64).reshape(-1, 3) * np.asarray(scale, dtype=np.float64).reshape(1, 3)
+    if len(pts_m) < 4:
+        return 0.0, 0.0, 0.0
+    ext = pts_m.max(axis=0) - pts_m.min(axis=0)
+    min_ext = float(ext.min())
+    max_ext = float(ext.max())
+    vol = 0.0
+    if tris is not None and len(tris) > 0:
+        t_arr = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+        v0 = pts_m[t_arr[:, 0]]
+        v1 = pts_m[t_arr[:, 1]]
+        v2 = pts_m[t_arr[:, 2]]
+        vol = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0))
+    return min_ext, max_ext, vol
+
+
 def suppress_degenerate_collision_meshes(world) -> int:
     """Clear collision flags/cooking on visual-only or sub-threshold degenerate meshes."""
     import motrixsim.msd as msd
@@ -1533,8 +1584,10 @@ def suppress_degenerate_collision_meshes(world) -> int:
 
     meshes = world.assets.meshes or {}
     suppressed = 0
+    min_convex_vol = 1.25e-7
+    min_convex_ext = 2.0e-4
 
-    def _check(geoms) -> None:
+    def _check(geoms, *, is_static_world: bool) -> None:
         nonlocal suppressed
         for geom in geoms or []:
             cg = int(geom.collision_mask.collide_group)
@@ -1553,10 +1606,21 @@ def suppress_degenerate_collision_meshes(world) -> int:
             if md is None:
                 continue
             verts = np.asarray(md.vertices, dtype=np.float64).reshape(-1, 3)
+            tris = getattr(md, "triangles", None)
             scale = _geom_abs_scale(geom, asset)
-            if len(verts) < 4 or _quickhull_decimate_part(
-                verts, scale, min_vol=1.5e-7, min_extent=2.0e-4
-            ) is None:
+            min_ext, max_ext, signed_vol = _mesh_scaled_bounds_and_volume(verts, tris, scale)
+            # Large planar triangle-soup walls/ceilings (e.g. 6m architectural walls) are
+            # valid static triangle colliders; never strip them via convex-thickness rules.
+            if is_static_world and geom.collision_cooking is None and max_ext >= 0.5:
+                continue
+            is_valid = len(verts) >= 4 and min_ext >= min_convex_ext and (
+                signed_vol >= min_convex_vol
+                or _quickhull_decimate_part(
+                    verts, scale, min_vol=min_convex_vol, min_extent=min_convex_ext
+                )
+                is not None
+            )
+            if not is_valid:
                 vis_mask = msd.CollisionMask()
                 vis_mask.collide_group = 0
                 vis_mask.collide_with = 0
@@ -1564,10 +1628,10 @@ def suppress_degenerate_collision_meshes(world) -> int:
                 geom.collision_cooking = None
                 suppressed += 1
 
-    _check(world.hierarchy.geoms)
+    _check(world.hierarchy.geoms, is_static_world=True)
     for body in world.hierarchy.bodies:
         for link in iter_links(body.link):
-            _check(link.geoms)
+            _check(link.geoms, is_static_world=False)
     if suppressed:
         log.debug("collision", f"suppressed {suppressed} sub-threshold collision mesh(es)")
     return suppressed

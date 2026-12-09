@@ -243,6 +243,7 @@ def test_fix_zero_erp_contacts_prevents_table_sinking(tmp_path: Path):
     world = msd.from_file(str(path))
     world.add_ground_plane(0.0)
     assert fix_zero_erp_contacts(world) == 1
+    assert world.hierarchy.bodies[0].link.geoms[0].physics_material.contact_model.variant == "hard"
     model = world.build()
     model.options.timestep = 0.005
     data = mx.SceneData(model)
@@ -255,6 +256,71 @@ def test_fix_zero_erp_contacts_prevents_table_sinking(tmp_path: Path):
     z_end = float(box.get_position(data)[2])
     assert z_end == pytest.approx(0.05, abs=1e-3)
     assert abs(z_end - z_mid) < 1e-4
+
+
+def test_fix_zero_erp_inelastic_contacts_uses_impedance_for_stacks(tmp_path: Path):
+    import motrixsim as mx
+    import motrixsim.msd as msd
+
+    path = _write_usda(
+        tmp_path,
+        "inelastic_stack.usda",
+        """
+    def Material "PhysMat" (
+        prepend apiSchemas = ["PhysicsMaterialAPI"]
+    )
+    {
+        float physics:restitution = 0.0
+        float physics:staticFriction = 0.5
+        float physics:dynamicFriction = 0.5
+    }
+    def Xform "crate_0" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 2.0
+        double3 xformOp:translate = (0, 0, 0.05)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Cube "geom" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+        )
+        {
+            double size = 0.1
+            bool physics:collisionEnabled = 1
+            rel material:binding:physics = </World/PhysMat>
+        }
+    }
+    def Xform "crate_1" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 2.0
+        double3 xformOp:translate = (0, 0, 0.15)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Cube "geom" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+        )
+        {
+            double size = 0.1
+            bool physics:collisionEnabled = 1
+            rel material:binding:physics = </World/PhysMat>
+        }
+    }
+""",
+    )
+    world = msd.from_file(str(path))
+    world.add_ground_plane(0.0)
+    assert fix_zero_erp_contacts(world) == 2
+    for body in world.hierarchy.bodies:
+        assert body.link.geoms[0].physics_material.contact_model.variant == "impedance"
+
+    model = world.build()
+    model.options.timestep = 0.005
+    data = mx.SceneData(model)
+    top = model.get_body("/World/crate_1")
+    for _ in range(400):
+        mx.step(model, data)
+    assert float(top.get_position(data)[2]) == pytest.approx(0.15, abs=5e-3)
 
 
 def test_cache_coacd_convex_decompositions_preserves_concavity_mass_and_hits_cache(
@@ -471,3 +537,63 @@ def test_quickhull_decimate_and_suppress_degenerate_collision_meshes(tmp_path: P
     assert int(geoms["/World/Obj/Flat"].collision_mask.collide_group) == 0
     assert geoms["/World/Obj/Flat"].collision_cooking is None
     assert int(geoms["/World/Obj/Solid"].collision_mask.collide_group) != 0
+
+
+def test_suppress_degenerate_preserves_static_walls_and_thin_valid_hulls(tmp_path: Path) -> None:
+    import motrixsim.msd as msd
+
+    # Thin valid 3D hull: 12mm x 5mm x 4.5mm box -> volume = 2.7e-7 > 1.25e-7
+    # Sub-threshold boss: 4mm x 4mm x 4mm box -> volume = 6.4e-8 < 1.25e-7
+    path = _write_usda(
+        tmp_path,
+        "wall_and_rim.usda",
+        """
+    def Mesh "WallPanel" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3, 3]
+        int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+        point3f[] points = [(0, 0, 0), (6.0, 0, 0), (6.0, 0, 3.0), (0, 0, 3.0)]
+        bool physics:collisionEnabled = 1
+    }
+    def Xform "Crate" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        def Mesh "BaseFootRim" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+        )
+        {
+            uniform token physics:approximation = "convexHull"
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [0,1,2,3, 4,7,6,5, 0,4,5,1, 2,6,7,3, 0,3,7,4, 1,5,6,2]
+            point3f[] points = [
+                (-0.006,-0.0025,0.0), (0.006,-0.0025,0.0), (0.006,0.0025,0.0), (-0.006,0.0025,0.0),
+                (-0.006,-0.0025,0.0045), (0.006,-0.0025,0.0045), (0.006,0.0025,0.0045), (-0.006,0.0025,0.0045)
+            ]
+            bool physics:collisionEnabled = 1
+        }
+        def Mesh "BossShard" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+        )
+        {
+            uniform token physics:approximation = "convexHull"
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [0,1,2,3, 4,7,6,5, 0,4,5,1, 2,6,7,3, 0,3,7,4, 1,5,6,2]
+            point3f[] points = [
+                (-0.002,-0.002,-0.002), (0.002,-0.002,-0.002), (0.002,0.002,-0.002), (-0.002,0.002,-0.002),
+                (-0.002,-0.002,0.002), (0.002,-0.002,0.002), (0.002,0.002,0.002), (-0.002,0.002,0.002)
+            ]
+            bool physics:collisionEnabled = 1
+        }
+    }
+""",
+    )
+    world = msd.from_file(str(path))
+    assert suppress_degenerate_collision_meshes(world) == 1
+    wall = next(g for g in world.hierarchy.geoms if g.name == "/World/WallPanel")
+    assert int(wall.collision_mask.collide_group) != 0
+    crate_geoms = {g.name: g for g in world.hierarchy.bodies[0].link.geoms}
+    assert int(crate_geoms["/World/Crate/BaseFootRim"].collision_mask.collide_group) != 0
+    assert int(crate_geoms["/World/Crate/BossShard"].collision_mask.collide_group) == 0

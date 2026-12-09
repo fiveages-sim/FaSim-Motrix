@@ -32,7 +32,7 @@ def _as_vec3(val, default):
 
 
 def normalize_omnipbr_shader_ids(stage) -> int:
-    """Ensure YCB-style ``@OmniPBR.mdl@`` shaders expose an OmniPBR id."""
+    """Ensure ``@OmniPBR.mdl@`` shaders expose ``info:id = OmniPBR`` and surface output."""
     from pxr import Sdf, Usd, UsdShade
 
     fixed = 0
@@ -46,12 +46,20 @@ def normalize_omnipbr_shader_ids(stage) -> int:
         mdl = prim.GetAttribute("info:mdl:sourceAsset")
         asset = mdl.Get() if mdl else None
         path = str(getattr(asset, "path", asset) or "").replace("\\", "/")
-        if Path(path).name != "OmniPBR.mdl" or "Looks/OmniPBR" not in str(prim.GetPath()):
+        if Path(path).name.lower() != "omnipbr.mdl":
             continue
         prim.CreateAttribute("info:implementationSource", Sdf.ValueTypeNames.Token).Set("id")
         shader.CreateIdAttr("OmniPBR")
+        shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        parent = prim.GetParent()
+        if parent and parent.IsValid() and parent.IsA(UsdShade.Material):
+            mat = UsdShade.Material(parent)
+            surf_out = mat.CreateSurfaceOutput()
+            if not surf_out.HasConnectedSource():
+                surf_out.ConnectToSource(shader.ConnectableAPI(), "surface")
         fixed += 1
-        print(f"material: set OmniPBR id on {prim.GetPath()}")
+    if fixed:
+        print(f"material: set OmniPBR id on {fixed} shader(s)")
     return fixed
 
 
@@ -349,6 +357,607 @@ def normalize_omnisurface_shaders(stage) -> int:
     if converted:
         print(f"material: converted {converted} OmniSurface shader(s)")
     return converted
+
+
+def _material_cache_root() -> Path | None:
+    """Return on-disk cache root for baked material textures, or None when disabled."""
+    import os
+
+    raw = os.environ.get("FASIM_MOTRIX_MATERIAL_CACHE", "").strip()
+    if raw.lower() in ("0", "false", "off", "none"):
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".cache" / "motrixsim" / "fasim_materials"
+
+
+def _srgb_to_linear(arr):
+    import numpy as np
+
+    a = np.asarray(arr, dtype=np.float32)
+    return np.where(a <= 0.04045, a / 12.92, ((np.maximum(a, 0.04045) + 0.055) / 1.055) ** 2.4)
+
+
+def _linear_to_srgb_u8(arr):
+    import numpy as np
+
+    a = np.clip(np.asarray(arr, dtype=np.float32), 0.0, 1.0)
+    srgb = np.where(a <= 0.0031308, a * 12.92, 1.055 * (a ** (1.0 / 2.4)) - 0.055)
+    return np.clip(np.rint(srgb * 255.0), 0, 255).astype(np.uint8)
+
+
+def _resolve_mdl_rel(mdl_path: Path, rel: str) -> Path | None:
+    raw = str(rel or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("::"):
+        return None
+    p = (mdl_path.parent / raw).resolve()
+    return p if p.is_file() else None
+
+
+def _parse_omniue4_mdl(mdl_path: Path) -> dict[str, object] | None:
+    """Parse parameter defaults and shader graph structure from an ``OmniUe4`` MDL file."""
+    import re
+
+    if not mdl_path.is_file():
+        return None
+    try:
+        text = mdl_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    if not any(
+        tok in text
+        for tok in ("::OmniUe4Base(", "OmniUe4Base(", "::OmniUe4Translucent(", "::OmniUe4Subsurface(")
+    ):
+        return None
+
+    m_export = re.search(r"\bexport\s+material\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", text)
+    if not m_export:
+        return None
+
+    # Find matching closing paren of the material parameter list (ignoring nested parens).
+    idx = m_export.end()
+    depth = 1
+    while idx < len(text) and depth > 0:
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        idx += 1
+    header = text[m_export.end() : idx - 1]
+    body = text[idx:]
+
+    defaults: dict[str, object] = {}
+    for m in re.finditer(
+        r'\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*texture_2d\(\s*"([^"]+)"\s*,\s*([^)]+)\)',
+        header,
+    ):
+        resolved = _resolve_mdl_rel(mdl_path, m.group(2))
+        if resolved is not None:
+            defaults[m.group(1)] = ("tex", resolved, "srgb" in m.group(3).lower())
+
+    for m in re.finditer(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:float4|float3|color)\(\s*([^)]+)\)",
+        header,
+    ):
+        parts = [p.strip().rstrip("fF") for p in m.group(2).split(",")]
+        try:
+            vals = tuple(float(x) for x in parts)
+        except ValueError:
+            continue
+        if len(vals) == 1:
+            vals = (vals[0], vals[0], vals[0])
+        if len(vals) >= 3:
+            defaults[m.group(1)] = vals
+
+    for m in re.finditer(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(true|false|[+-]?\d+(?:\.\d+)?f?)\b",
+        header,
+    ):
+        key, raw_val = m.group(1), m.group(2)
+        if key in defaults:
+            continue
+        if raw_val in ("true", "false"):
+            defaults[key] = raw_val == "true"
+        else:
+            try:
+                defaults[key] = float(raw_val.rstrip("fF"))
+            except ValueError:
+                pass
+
+    inline_albedo: Path | None = None
+    inline_normal: Path | None = None
+    inline_orm: Path | None = None
+    for m in re.finditer(r'texture_2d\(\s*"([^"]+)"\s*,\s*([^)]+)\)', body):
+        resolved = _resolve_mdl_rel(mdl_path, m.group(1))
+        if resolved is None:
+            continue
+        stem = resolved.stem.upper()
+        if stem.endswith("_N") or "_N_" in stem:
+            inline_normal = inline_normal or resolved
+        elif stem.endswith("_ORM") or "_ORM_" in stem or "ROUGHNESS" in stem:
+            inline_orm = inline_orm or resolved
+        elif stem.endswith("_D") or "_D_" in stem or "srgb" in m.group(2).lower():
+            inline_albedo = inline_albedo or resolved
+
+    opacity_match = re.search(
+        r"OpacityMask_mdl\s*=\s*.*?(?:-\s*([0-9.]+)f?\s*\))",
+        body,
+    )
+    opacity_threshold = float(opacity_match.group(1)) if opacity_match else 0.3333
+    m_rough = re.search(r"\bfloat\s+Roughness_mdl\s*=\s*([0-9.]+)f?\s*;", body)
+    m_metal = re.search(r"\bfloat\s+Metallic_mdl\s*=\s*([0-9.]+)f?\s*;", body)
+
+    return {
+        "mdl_path": mdl_path,
+        "defaults": defaults,
+        "inline_albedo": inline_albedo,
+        "inline_normal": inline_normal,
+        "inline_orm": inline_orm,
+        "has_rgba_part_mask": (
+            "MaskSelection" in header
+            and "Body" in body
+            and ("Handle" in body or "Cap" in body)
+        ),
+        "has_color_mask_lerp": (
+            "ColorAlbedo" in body and "MaskSelection" in body and "math::lerp" in body
+        ),
+        "has_overlay_text": "Text" in defaults and ">= 0.5" in body,
+        "has_alpha_mask_tex": "AlphaSelection" in body and "OpacityMask_mdl" in body,
+        "has_base_alpha_cutout": (
+            "AlphaSelection" not in body
+            and "OpacityMask_mdl" in body
+            and ".w" in body
+        ),
+        "opacity_threshold": opacity_threshold,
+        "emissive_expr": "EmissiveColor" in body and "EmissiveStrength" in body,
+        "literal_roughness": float(m_rough.group(1)) if m_rough else None,
+        "literal_metallic": float(m_metal.group(1)) if m_metal else None,
+    }
+
+
+def _resolve_usd_asset(val, stage, mdl_path: Path) -> Path | None:
+    if val is None:
+        return None
+    if isinstance(val, tuple) and len(val) >= 2 and val[0] == "tex":
+        return val[1] if isinstance(val[1], Path) and val[1].is_file() else None
+    raw = str(getattr(val, "resolvedPath", "") or getattr(val, "path", "") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p
+    if not p.is_absolute():
+        for base in (mdl_path.parent,):
+            cand = (base / raw).resolve()
+            if cand.is_file():
+                return cand
+        root = stage.GetRootLayer().realPath
+        if root:
+            cand = (Path(root).parent / raw).resolve()
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _file_fingerprint(path: Path | None) -> list:
+    if path is None or not path.is_file():
+        return []
+    st = path.stat()
+    return [str(path), st.st_mtime_ns, st.st_size]
+
+
+def _load_rgb_u8(path: Path, *, max_side: int = 1024, target_size: tuple[int, int] | None = None):
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(path) as im:
+        rgb = im.convert("RGB")
+        if target_size is not None and rgb.size != target_size:
+            rgb = rgb.resize(target_size, Image.Resampling.BILINEAR)
+        elif target_size is None and max(rgb.size) > max_side:
+            scale = max_side / float(max(rgb.size))
+            rgb = rgb.resize(
+                (max(1, int(round(rgb.width * scale))), max(1, int(round(rgb.height * scale)))),
+                Image.Resampling.BILINEAR,
+            )
+        return np.asarray(rgb, dtype=np.uint8)
+
+
+def _load_rgba_u8(path: Path, *, max_side: int = 1024, target_size: tuple[int, int] | None = None):
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(path) as im:
+        rgba = im.convert("RGBA")
+        if target_size is not None and rgba.size != target_size:
+            rgba = rgba.resize(target_size, Image.Resampling.BILINEAR)
+        elif target_size is None and max(rgba.size) > max_side:
+            scale = max_side / float(max(rgba.size))
+            rgba = rgba.resize(
+                (max(1, int(round(rgba.width * scale))), max(1, int(round(rgba.height * scale)))),
+                Image.Resampling.BILINEAR,
+            )
+        return np.asarray(rgba, dtype=np.uint8)
+
+
+def _write_cached_png(path: Path, arr_u8) -> Path:
+    from PIL import Image
+
+    if path.is_file() and path.stat().st_size > 0:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".png.tmp")
+    Image.fromarray(arr_u8).save(tmp, format="PNG")
+    tmp.replace(path)
+    return path
+
+
+def normalize_omniue4_shaders(stage, *, cache_dir: Path | None = None) -> int:
+    """Convert Unreal-exported ``::OmniUe4Base`` MDL shaders to ``OmniPBR``.
+
+    Evaluates common UE4 parameter graphs (``ColorAlbedo`` + ``MaskSelection``
+    + ``AlbedoTexture``, multi-channel ``Body/Handle/Cap`` masks, packed
+    ``MergeMapInput`` ORM textures, ``Text`` overlay signs, ``AlphaSelection``
+    cutouts, tiling, and ``EmissiveColor/Strength``) and caches any derived
+    textures so MotrixSim ``usd2msd`` imports textured PBR materials cleanly.
+    """
+    import hashlib
+    import json
+    import tempfile
+    import numpy as np
+    from pxr import Gf, Sdf, Usd, UsdShade
+
+    root = cache_dir if cache_dir is not None else _material_cache_root()
+    if root is None:
+        root = Path(tempfile.mkdtemp(prefix="fasim_materials_"))
+
+    parsed_cache: dict[Path, dict[str, object] | None] = {}
+    baked_mem_cache: dict[str, dict[str, object]] = {}
+    converted = 0
+
+    for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
+        if not prim.IsValid() or not prim.IsA(UsdShade.Shader):
+            continue
+        mdl_attr = prim.GetAttribute("info:mdl:sourceAsset")
+        if not mdl_attr or not mdl_attr.HasAuthoredValue():
+            continue
+        asset_val = mdl_attr.Get()
+        candidate = str(getattr(asset_val, "resolvedPath", "") or getattr(asset_val, "path", "") or "").strip()
+        if not candidate:
+            continue
+        mdl_path = Path(candidate).resolve()
+        if mdl_path not in parsed_cache:
+            parsed_cache[mdl_path] = _parse_omniue4_mdl(mdl_path)
+        info = parsed_cache[mdl_path]
+        if info is None:
+            continue
+
+        shader = UsdShade.Shader(prim)
+        params: dict[str, object] = dict(info["defaults"])  # type: ignore[arg-type]
+        for inp in shader.GetInputs():
+            if inp.GetAttr().HasAuthoredValue():
+                val = inp.Get()
+                if val is not None:
+                    params[inp.GetBaseName()] = val
+
+        def _get_vec3(name: str, default: tuple[float, float, float]) -> tuple[float, float, float]:
+            val = params.get(name)
+            if val is None:
+                return default
+            try:
+                return (float(val[0]), float(val[1]), float(val[2]))
+            except Exception:
+                return default
+
+        def _get_float(name: str, default: float) -> float:
+            val = params.get(name)
+            if val is None:
+                return default
+            try:
+                return float(val)
+            except Exception:
+                return default
+
+        def _get_tex(*names: str, fallback: Path | None = None) -> Path | None:
+            for name in names:
+                if name in params:
+                    p = _resolve_usd_asset(params[name], stage, mdl_path)
+                    if p is not None:
+                        return p
+            return fallback
+
+        albedo_tex = _get_tex(
+            "AlbedoTexture",
+            "BaseColor_Texture",
+            "TextureSelection",
+            "DiffuseTexture",
+            "BaseColorMap",
+            fallback=info["inline_albedo"],  # type: ignore[arg-type]
+        )
+        mask_tex = _get_tex("MaskSelection")
+        normal_tex = _get_tex(
+            "MainNormalInput",
+            "NormalMap",
+            "NormalTexture",
+            fallback=info["inline_normal"],  # type: ignore[arg-type]
+        )
+        orm_tex = _get_tex(
+            "MergeMapInput",
+            fallback=info["inline_orm"],  # type: ignore[arg-type]
+        )
+        text_tex = _get_tex("Text")
+        alpha_tex = _get_tex("AlphaSelection")
+
+        color_albedo = _get_vec3("ColorAlbedo", (0.5, 0.5, 0.5))
+        base_tint = _get_vec3("BaseColor_Tint", (1.0, 1.0, 1.0))
+        body_col = _get_vec3("Body", (0.128, 0.128, 0.128))
+        handle_col = _get_vec3("Handle", (0.128, 0.128, 0.128))
+        cap_col = _get_vec3("Cap", (0.128, 0.128, 0.128))
+        desat = max(0.0, min(1.0, _get_float("Desaturation", 0.0)))
+        r_min = _get_float("RoughnessMin", 0.1)
+        r_max = _get_float("RoughnessMax", 0.9)
+
+        tiling = params.get("MainTiling")
+        if tiling is not None and hasattr(tiling, "__len__") and len(tiling) >= 2:
+            uv_scale = (float(tiling[0]), float(tiling[1]))
+        else:
+            uv_scale = (_get_float("U_Tiling", 1.0), _get_float("V_Tiling", 1.0))
+
+        cache_payload = {
+            "v": 1,
+            "mdl": str(mdl_path),
+            "albedo": _file_fingerprint(albedo_tex),
+            "mask": _file_fingerprint(mask_tex),
+            "orm": _file_fingerprint(orm_tex),
+            "text": _file_fingerprint(text_tex),
+            "alpha": _file_fingerprint(alpha_tex),
+            "color_albedo": color_albedo if info["has_color_mask_lerp"] else None,
+            "rgba_parts": (
+                [body_col, handle_col, cap_col] if info["has_rgba_part_mask"] else None
+            ),
+            "desat": desat,
+            "r_minmax": (r_min, r_max),
+            "has_overlay_text": bool(info["has_overlay_text"]),
+            "has_color_mask_lerp": bool(info["has_color_mask_lerp"]),
+            "has_rgba_part_mask": bool(info["has_rgba_part_mask"]),
+        }
+        mat_key = hashlib.sha1(
+            json.dumps(cache_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+
+        if mat_key not in baked_mem_cache:
+            derived: dict[str, object] = {}
+
+            # 1. Albedo evaluation
+            if info["has_rgba_part_mask"] and mask_tex is not None and albedo_tex is not None:
+                m_rgba = _load_rgba_u8(mask_tex)
+                h, w = m_rgba.shape[:2]
+                alb = _srgb_to_linear(_load_rgb_u8(albedo_tex, target_size=(w, h)) / 255.0)
+                m = m_rgba.astype(np.float32) / 255.0
+                out_lin = np.zeros_like(alb)
+                out_lin = out_lin * (1.0 - m[..., 0:1]) + np.asarray(body_col, np.float32) * m[..., 0:1]
+                out_lin = out_lin * (1.0 - m[..., 1:2]) + np.asarray(handle_col, np.float32) * m[..., 1:2]
+                out_lin = out_lin * (1.0 - m[..., 2:3]) + np.asarray(cap_col, np.float32) * m[..., 2:3]
+                out_lin = out_lin * (1.0 - m[..., 3:4]) + alb * m[..., 3:4]
+                out_path = _write_cached_png(root / f"{mat_key}_albedo.png", _linear_to_srgb_u8(out_lin))
+                derived["diffuse_texture"] = out_path
+                derived["diffuse_tint"] = (1.0, 1.0, 1.0)
+            elif info["has_color_mask_lerp"] and mask_tex is not None and albedo_tex is not None:
+                m_rgb = _load_rgb_u8(mask_tex)
+                m_max = int(m_rgb.max())
+                m_min = int(m_rgb.min())
+                if m_max < 2:
+                    derived["diffuse_color"] = color_albedo
+                elif m_min > 253:
+                    derived["diffuse_texture"] = albedo_tex
+                    derived["diffuse_tint"] = (1.0, 1.0, 1.0)
+                else:
+                    h, w = m_rgb.shape[:2]
+                    alb = _srgb_to_linear(_load_rgb_u8(albedo_tex, target_size=(w, h)) / 255.0)
+                    mf = m_rgb.astype(np.float32) / 255.0
+                    c_lin = np.asarray(color_albedo, dtype=np.float32).reshape(1, 1, 3)
+                    out_lin = c_lin * (1.0 - mf) + alb * mf
+                    out_path = _write_cached_png(
+                        root / f"{mat_key}_albedo.png", _linear_to_srgb_u8(out_lin)
+                    )
+                    derived["diffuse_texture"] = out_path
+                    derived["diffuse_tint"] = (1.0, 1.0, 1.0)
+            elif info["has_overlay_text"] and text_tex is not None and albedo_tex is not None:
+                base_u8 = _load_rgb_u8(albedo_tex)
+                h, w = base_u8.shape[:2]
+                txt_u8 = _load_rgb_u8(text_tex, target_size=(w, h))
+                base_lin = _srgb_to_linear(base_u8 / 255.0)
+                txt_lin = np.asarray(txt_u8, dtype=np.float32) / 255.0
+                screen = 1.0 - 2.0 * (1.0 - txt_lin) * (1.0 - base_lin)
+                mult = 2.0 * txt_lin * base_lin
+                out_lin = np.where(txt_lin >= 0.5, screen, mult)
+                out_path = _write_cached_png(
+                    root / f"{mat_key}_albedo.png", _linear_to_srgb_u8(out_lin)
+                )
+                derived["diffuse_texture"] = out_path
+                derived["diffuse_tint"] = (1.0, 1.0, 1.0)
+            elif albedo_tex is not None:
+                if desat > 1e-3:
+                    alb_u8 = _load_rgb_u8(albedo_tex)
+                    alb_lin = _srgb_to_linear(alb_u8 / 255.0)
+                    lum = (alb_lin[..., 0] * 0.3 + alb_lin[..., 1] * 0.59 + alb_lin[..., 2] * 0.11)[
+                        ..., None
+                    ]
+                    out_lin = alb_lin * (1.0 - desat) + lum * desat
+                    out_path = _write_cached_png(
+                        root / f"{mat_key}_albedo.png", _linear_to_srgb_u8(out_lin)
+                    )
+                    derived["diffuse_texture"] = out_path
+                else:
+                    derived["diffuse_texture"] = albedo_tex
+                derived["diffuse_tint"] = base_tint
+            elif info["emissive_expr"]:
+                derived["diffuse_color"] = (0.0, 0.0, 0.0)
+            elif "ColorAlbedo" in params:
+                derived["diffuse_color"] = color_albedo
+            else:
+                derived["diffuse_color"] = _get_vec3("BaseColor", base_tint)
+
+            # 2. Roughness & metallic from ORM (R=AO, G=Roughness, B=Metallic)
+            if orm_tex is not None:
+                orm = _load_rgb_u8(orm_tex)
+                rough = np.clip(r_min + (r_max - r_min) * (orm[..., 1].astype(np.float32) / 255.0), 0.04, 1.0)
+                metal = np.clip(orm[..., 2].astype(np.float32) / 255.0, 0.0, 1.0)
+                if float(rough.std()) < 0.02:
+                    derived["roughness_const"] = float(rough.mean())
+                else:
+                    r_u8 = np.clip(np.rint(rough * 255.0), 0, 255).astype(np.uint8)
+                    derived["roughness_tex"] = _write_cached_png(root / f"{mat_key}_r.png", r_u8)
+                if float(metal.std()) < 0.02:
+                    derived["metallic_const"] = float(metal.mean())
+                else:
+                    m_u8 = np.clip(np.rint(metal * 255.0), 0, 255).astype(np.uint8)
+                    derived["metallic_tex"] = _write_cached_png(root / f"{mat_key}_m.png", m_u8)
+            else:
+                fallback_r = (
+                    info["literal_roughness"]
+                    if info["literal_roughness"] is not None
+                    else 0.5
+                )
+                fallback_m = (
+                    info["literal_metallic"]
+                    if info["literal_metallic"] is not None
+                    else 0.0
+                )
+                derived["roughness_const"] = max(0.04, min(1.0, _get_float("Roughness", float(fallback_r))))
+                derived["metallic_const"] = max(0.0, min(1.0, _get_float("Metallic", float(fallback_m))))
+
+            baked_mem_cache[mat_key] = derived
+
+        derived = baked_mem_cache[mat_key]
+
+        # Clear UE4 / MDL metadata & incompatible attributes cleanly.
+        for prop_name in (
+            "info:implementationSource",
+            "info:mdl:sourceAsset",
+            "info:mdl:sourceAsset:subIdentifier",
+        ):
+            if prim.HasProperty(prop_name):
+                prim.RemoveProperty(prop_name)
+        for inp in list(shader.GetInputs()):
+            prim.RemoveProperty(inp.GetFullName())
+
+        prim.CreateAttribute("info:implementationSource", Sdf.ValueTypeNames.Token).Set("id")
+        shader.CreateIdAttr("OmniPBR")
+
+        if "diffuse_texture" in derived:
+            diff_p = Path(str(derived["diffuse_texture"]))
+            shader.CreateInput("diffuse_texture", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(diff_p.as_posix()))
+            tint = derived.get("diffuse_tint", (1.0, 1.0, 1.0))
+            shader.CreateInput("diffuse_tint", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*tint))
+        else:
+            col = derived.get("diffuse_color", (0.5, 0.5, 0.5))
+            shader.CreateInput("diffuse_color_constant", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*col))
+
+        if "roughness_tex" in derived:
+            shader.CreateInput("reflectionroughness_texture", Sdf.ValueTypeNames.Asset).Set(
+                Sdf.AssetPath(Path(str(derived["roughness_tex"])).as_posix())
+            )
+            shader.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(1.0)
+        else:
+            shader.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(
+                float(derived.get("roughness_const", 0.5))
+            )
+
+        if "metallic_tex" in derived:
+            shader.CreateInput("metallic_texture", Sdf.ValueTypeNames.Asset).Set(
+                Sdf.AssetPath(Path(str(derived["metallic_tex"])).as_posix())
+            )
+            shader.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(1.0)
+        else:
+            shader.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(
+                float(derived.get("metallic_const", 0.0))
+            )
+
+        shader.CreateInput("specular_level", Sdf.ValueTypeNames.Float).Set(0.5)
+
+        if normal_tex is not None:
+            shader.CreateInput("normalmap_texture", Sdf.ValueTypeNames.Asset).Set(
+                Sdf.AssetPath(normal_tex.as_posix())
+            )
+
+        if abs(uv_scale[0] - 1.0) > 1e-4 or abs(uv_scale[1] - 1.0) > 1e-4:
+            shader.CreateInput("texture_scale", Sdf.ValueTypeNames.Float2).Set(
+                Gf.Vec2f(float(uv_scale[0]), float(uv_scale[1]))
+            )
+
+        if info["has_alpha_mask_tex"] and alpha_tex is not None:
+            shader.CreateInput("opacity_texture", Sdf.ValueTypeNames.Asset).Set(
+                Sdf.AssetPath(alpha_tex.as_posix())
+            )
+            shader.CreateInput("enable_opacity", Sdf.ValueTypeNames.Bool).Set(True)
+            shader.CreateInput("enable_opacity_texture", Sdf.ValueTypeNames.Bool).Set(True)
+            shader.CreateInput("opacity_threshold", Sdf.ValueTypeNames.Float).Set(
+                float(info["opacity_threshold"])
+            )
+        elif info["has_base_alpha_cutout"]:
+            shader.CreateInput("enable_opacity", Sdf.ValueTypeNames.Bool).Set(True)
+            shader.CreateInput("opacity_threshold", Sdf.ValueTypeNames.Float).Set(
+                float(info["opacity_threshold"])
+            )
+
+        if info["emissive_expr"]:
+            e_col = _get_vec3("EmissiveColor", (1.0, 1.0, 1.0))
+            e_str = _get_float("EmissiveStrength", 1.0)
+            if max(e_col) * e_str > 0.0:
+                shader.CreateInput("enable_emission", Sdf.ValueTypeNames.Bool).Set(True)
+                shader.CreateInput("emissive_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*e_col))
+                shader.CreateInput("emissive_intensity", Sdf.ValueTypeNames.Float).Set(e_str)
+
+        shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        parent = prim.GetParent()
+        if parent and parent.IsValid() and parent.IsA(UsdShade.Material):
+            mat = UsdShade.Material(parent)
+            mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+            mdl_out = mat.GetSurfaceOutput("mdl")
+            if mdl_out:
+                mdl_out.GetAttr().ClearConnections()
+
+        converted += 1
+
+    if converted:
+        print(f"material: converted {converted} OmniUe4 shader(s)")
+    return converted
+
+
+def normalize_scaled_lights(stage) -> int:
+    """Scale down excessive intensities on cm-scaled area/sphere lights.
+
+    Unreal/Isaac environments authored in centimeters often carry ``scale=0.01``
+    with very high ``inputs:intensity`` (e.g. ``400000``) tuned for Omniverse RTX
+    tone-mapping; Motrix/Bevy imports the meter-scaled geometry while preserving raw
+    lumens, blowing out floors and walls.
+    """
+    from pxr import Usd, UsdGeom
+
+    cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    scaled = 0
+    for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
+        if prim.GetTypeName() not in ("RectLight", "SphereLight", "DiskLight"):
+            continue
+        xf = cache.GetLocalToWorldTransform(prim)
+        rot = xf.ExtractRotationMatrix()
+        avg_scale = sum(float(rot.GetRow(i).GetLength()) for i in range(3)) / 3.0
+        if avg_scale >= 0.1 or avg_scale <= 1e-6:
+            continue
+        inp = prim.GetAttribute("inputs:intensity")
+        if not inp:
+            continue
+        val = inp.Get()
+        if val is None or float(val) <= 10000.0:
+            continue
+        factor = max(0.15, min(1.0, avg_scale * 15.0))
+        inp.Set(float(val) * factor)
+        scaled += 1
+    if scaled:
+        print(f"light: normalized intensity on {scaled} scaled USD light(s)")
+    return scaled
 
 
 def fix_physics_only_material_bindings(stage) -> int:

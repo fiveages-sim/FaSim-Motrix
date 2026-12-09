@@ -55,6 +55,8 @@ from fasim_motrix.materials import (
     explode_instances,
     normalize_omnipbr_shader_ids,
     normalize_omnisurface_shaders,
+    normalize_omniue4_shaders,
+    normalize_scaled_lights,
     restore_collision_enabled,
 )
 from fasim_motrix.overlay import write_reference_overlay, write_variant_overlay
@@ -63,7 +65,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 66
+_PREPARE_CACHE_VERSION = 67
 
 
 def _prepared_cache_root() -> Path | None:
@@ -249,6 +251,8 @@ def prepare_usd(
     )
     omnipbr = normalize_omnipbr_shader_ids(flat) if options.normalize_omnipbr_ids else 0
     omnisurface = normalize_omnisurface_shaders(flat)
+    omniue4 = normalize_omniue4_shaders(flat)
+    scaled_lights = normalize_scaled_lights(flat)
     wheel_pad = apply_wheel_collision_pad(flat, options.wheel_collision_pad)
     # Keep authored collision shapes, but make the kinematic table's 0.01 scale
     # explicit in its descendant geometry so box/convexDecomposition lands in
@@ -298,7 +302,7 @@ def prepare_usd(
         "prepare",
         f"remount={remounted} uninstance={uninstanced} "
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
-        f"omnisurface={omnisurface} fixed_materials={fixed_materials} "
+        f"omnisurface={omnisurface} omniue4={omniue4} scaled_lights={scaled_lights} fixed_materials={fixed_materials} "
         f"baked_mesh_scales={baked_mesh_scales} baked_link_scales={baked_link_scales} "
         f"baked_kinematic_scale={baked_kinematic_scale} baked_collisions={baked_collisions} "
         f"fixed_collision={fixed_collisions} link_collision={link_collisions} "
@@ -333,42 +337,41 @@ def _capture_msd_warnings():
     finally:
         root_logger.removeFilter(flt)
         if not records:
-            return
-        if log.is_debug():
+            pass
+        elif log.is_debug():
             for _lvl, msg in records:
                 for line in msg.splitlines():
                     if line.strip():
                         log.detail("usd-warn", line)
-            return
+        else:
+            non_rigid = 0
+            combine_mode = 0
+            unsupported_total = 0
+            for lvl, msg in records:
+                if lvl >= logging.ERROR:
+                    log.detail("usd-warn", msg)
+                elif "ignoring non-rigid USD Link transform" in msg:
+                    non_rigid += 1
+                elif "CombineMode is authored but ignored" in msg:
+                    combine_mode += 1
+                elif "unsupported USD features ignored: total=" in msg:
+                    match = _UNSUPPORTED_USD_TOTAL_RE.search(msg)
+                    unsupported_total += int(match.group(1)) if match else 1
+                else:
+                    log.detail("usd-warn", msg)
 
-        non_rigid = 0
-        combine_mode = 0
-        unsupported_total = 0
-        for lvl, msg in records:
-            if lvl >= logging.ERROR:
-                log.detail("usd-warn", msg)
-            elif "ignoring non-rigid USD Link transform" in msg:
-                non_rigid += 1
-            elif "CombineMode is authored but ignored" in msg:
-                combine_mode += 1
-            elif "unsupported USD features ignored: total=" in msg:
-                match = _UNSUPPORTED_USD_TOTAL_RE.search(msg)
-                unsupported_total += int(match.group(1)) if match else 1
-            else:
-                log.detail("usd-warn", msg)
-
-        parts: list[str] = []
-        if unsupported_total:
-            parts.append(f"{unsupported_total} unsupported features")
-        if non_rigid:
-            parts.append(f"{non_rigid} non-rigid transforms")
-        if combine_mode:
-            parts.append(f"{combine_mode} combine modes")
-        if parts:
-            log.detail(
-                "usd-import",
-                f"ignored {', '.join(parts)} (FASIM_MOTRIX_DEBUG=1 for details)",
-            )
+            parts: list[str] = []
+            if unsupported_total:
+                parts.append(f"{unsupported_total} unsupported features")
+            if non_rigid:
+                parts.append(f"{non_rigid} non-rigid transforms")
+            if combine_mode:
+                parts.append(f"{combine_mode} combine modes")
+            if parts:
+                log.detail(
+                    "usd-import",
+                    f"ignored {', '.join(parts)} (FASIM_MOTRIX_DEBUG=1 for details)",
+                )
 
 
 def build_model(

@@ -7,12 +7,22 @@ from pathlib import Path
 import pytest
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-from fasim_motrix.assets import _mdl_texture_deps, dep_to_cache_url
+from fasim_motrix.assets import (
+    _mdl_texture_deps,
+    cache_path_for_url,
+    dep_to_cache_url,
+    mount_fasim_cloud_assets,
+    reference_asset_paths,
+    resolve_fasim_rel_url,
+)
 from fasim_motrix.materials import (
     convert_gltf_materials,
     ensure_material_binding_api,
     fix_physics_only_material_bindings,
+    normalize_omnipbr_shader_ids,
     normalize_omnisurface_shaders,
+    normalize_omniue4_shaders,
+    normalize_scaled_lights,
 )
 
 
@@ -306,3 +316,220 @@ def test_ensure_material_binding_api_adds_missing_schema_and_is_idempotent() -> 
     assert mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
     assert phys_mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
     assert ensure_material_binding_api(stage) == 0
+
+
+def test_normalize_omnipbr_shader_ids_handles_arbitrary_looks_paths(tmp_path: Path) -> None:
+    stage = Usd.Stage.CreateInMemory()
+    mat = _bind_mdl_shader(stage, "/World/Props/Bin/Looks/LabelSG", "OmniPBR.mdl", "OmniPBR")
+    assert normalize_omnipbr_shader_ids(stage) == 1
+    shader = stage.GetPrimAtPath("/World/Props/Bin/Looks/LabelSG/Shader")
+    assert shader.GetAttribute("info:id").Get() == "OmniPBR"
+    surf_shader, _, _ = mat.ComputeSurfaceSource()
+    assert surf_shader and surf_shader.GetPrim().GetPath() == shader.GetPath()
+
+
+def test_normalize_omniue4_shaders_converts_ue4_variants_and_loads_in_msd(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+    import motrixsim.msd as msd
+
+    tex_dir = tmp_path / "Textures"
+    tex_dir.mkdir(parents=True, exist_ok=True)
+    # Write small deterministic PNGs: albedo (blueish), mask (half 0 / half 255),
+    # blank mask, ORM (AO=255, Roughness varies 50..200, Metallic=180), normal, RGBA cutout.
+    Image.fromarray(np.full((8, 8, 3), [40, 80, 200], dtype=np.uint8)).save(tex_dir / "T_Mix_D.png")
+    mask = np.zeros((8, 8, 3), dtype=np.uint8)
+    mask[:, 4:, :] = 255
+    Image.fromarray(mask).save(tex_dir / "T_Mix_M.png")
+    Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(tex_dir / "T_Blank_M.png")
+    orm = np.zeros((8, 8, 3), dtype=np.uint8)
+    orm[..., 0] = 255
+    orm[:4, :, 1] = 40
+    orm[4:, :, 1] = 220
+    orm[..., 2] = 180
+    Image.fromarray(orm).save(tex_dir / "T_Mix_ORM.png")
+    Image.fromarray(np.full((8, 8, 3), [128, 128, 255], dtype=np.uint8)).save(tex_dir / "T_Mix_N.png")
+    part_mask = np.zeros((8, 8, 4), dtype=np.uint8)
+    part_mask[:4, :, 0] = 255
+    part_mask[4:, :, 3] = 255
+    Image.fromarray(part_mask).save(tex_dir / "T_Part_M.png")
+    alpha_mask = np.zeros((8, 8, 3), dtype=np.uint8)
+    alpha_mask[:, 4:, :] = 255
+    Image.fromarray(alpha_mask).save(tex_dir / "T_Cut_M.png")
+
+    (tmp_path / "MI_ColorMask.mdl").write_text(
+        """mdl 1.3;
+using .::OmniUe4Base import *;
+export material MI_ColorMask(
+    float4 MainTiling = float4(1.0, 1.0, 0.0, 1.0),
+    uniform texture_2d MainNormalInput = texture_2d("./Textures/T_Mix_N.png", ::tex::gamma_linear),
+    float4 ColorAlbedo = float4(0.4, 0.1, 0.0, 1.0),
+    uniform texture_2d AlbedoTexture = texture_2d("./Textures/T_Mix_D.png", ::tex::gamma_srgb),
+    uniform texture_2d MaskSelection = texture_2d("./Textures/T_Mix_M.png", ::tex::gamma_linear),
+    uniform texture_2d MergeMapInput = texture_2d("./Textures/T_Mix_ORM.png", ::tex::gamma_linear),
+    float RoughnessMin = 0.1,
+    float RoughnessMax = 0.9)
+ = let {
+    float2 Local0 = (float2(MainTiling.x, MainTiling.y) * float2(0.0, 0.0));
+    float4 Local3 = tex::lookup_float4(MaskSelection, Local0, tex::wrap_repeat, tex::wrap_repeat);
+    float4 Local2 = tex::lookup_float4(AlbedoTexture, Local0, tex::wrap_repeat, tex::wrap_repeat);
+    float3 BaseColor_mdl = math::lerp(float3(ColorAlbedo.x, ColorAlbedo.y, ColorAlbedo.z), float3(Local2.x, Local2.y, Local2.z), float3(Local3.x, Local3.y, Local3.z));
+ } in ::OmniUe4Base(base_color: BaseColor_mdl);
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "MI_PartMask.mdl").write_text(
+        """mdl 1.3;
+using .::OmniUe4Base import *;
+export material MI_PartMask(
+    float4 Body = float4(0.0, 0.2, 0.4, 1.0),
+    float4 Handle = float4(0.1, 0.1, 0.1, 1.0),
+    float4 Cap = float4(0.8, 0.8, 0.8, 1.0),
+    uniform texture_2d MaskSelection = texture_2d("./Textures/T_Part_M.png", ::tex::gamma_linear),
+    uniform texture_2d AlbedoTexture = texture_2d("./Textures/T_Mix_D.png", ::tex::gamma_srgb),
+    uniform texture_2d MergeMapInput = texture_2d("./Textures/T_Mix_ORM.png", ::tex::gamma_linear))
+ = let {
+    float3 BaseColor_mdl = float3(Body.x, Handle.x, Cap.x);
+ } in ::OmniUe4Base(base_color: BaseColor_mdl);
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "M_Cutout.mdl").write_text(
+        """mdl 1.3;
+using .::OmniUe4Base import *;
+export material M_Cutout(
+    uniform texture_2d AlbedoTexture = texture_2d("./Textures/T_Mix_D.png", ::tex::gamma_srgb),
+    uniform texture_2d AlphaSelection = texture_2d("./Textures/T_Cut_M.png", ::tex::gamma_linear))
+ = let {
+    float4 Local4 = tex::lookup_float4(AlphaSelection, float2(0.0, 0.0), tex::wrap_repeat, tex::wrap_repeat);
+    float OpacityMask_mdl = (Local4.x - 0.3333) < 0.0f ? 0.0f : 1.0f;
+ } in ::OmniUe4Base(opacity: OpacityMask_mdl);
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "M_Glow.mdl").write_text(
+        """mdl 1.3;
+using .::OmniUe4Base import *;
+export material M_Glow(
+    float4 EmissiveColor = float4(0.3, 0.4, 0.5, 1.0),
+    float EmissiveStrength = 10.0)
+ = let {
+    float3 Local0 = (float3(EmissiveColor.x, EmissiveColor.y, EmissiveColor.z) * EmissiveStrength);
+ } in ::OmniUe4Base(emissive_color: Local0);
+""",
+        encoding="utf-8",
+    )
+
+    usda_path = tmp_path / "scene.usda"
+    stage = Usd.Stage.CreateNew(str(usda_path))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/World")
+
+    for i, (name, mdl, overrides) in enumerate(
+        [
+            ("MatMix", "MI_ColorMask.mdl", {"MainTiling": (Sdf.ValueTypeNames.Float4, (2.0, 3.0, 0.0, 1.0))}),
+            ("MatBlank", "MI_ColorMask.mdl", {"MaskSelection": (Sdf.ValueTypeNames.Asset, Sdf.AssetPath(str(tex_dir / "T_Blank_M.png")))}),
+            ("MatPart", "MI_PartMask.mdl", {}),
+            ("MatCut", "M_Cutout.mdl", {}),
+            ("MatGlow", "M_Glow.mdl", {}),
+        ]
+    ):
+        cube = UsdGeom.Cube.Define(stage, f"/World/Cube_{i}")
+        mat = _bind_mdl_shader(stage, f"/World/Looks/{name}", str(tmp_path / mdl), mdl.removesuffix(".mdl"))
+        sh = UsdShade.Shader(stage.GetPrimAtPath(f"/World/Looks/{name}/Shader"))
+        for k, (ty, val) in overrides.items():
+            sh.CreateInput(k, ty).Set(val)
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(mat)
+
+    cache_dir = tmp_path / "mat_cache"
+    assert normalize_omniue4_shaders(stage, cache_dir=cache_dir) == 5
+
+    sh_mix = UsdShade.Shader(stage.GetPrimAtPath("/World/Looks/MatMix/Shader"))
+    assert sh_mix.GetIdAttr().Get() == "OmniPBR"
+    assert tuple(sh_mix.GetInput("texture_scale").Get()) == pytest.approx((2.0, 3.0))
+    sh_blank = UsdShade.Shader(stage.GetPrimAtPath("/World/Looks/MatBlank/Shader"))
+    assert not sh_blank.GetInput("diffuse_texture")
+    assert tuple(sh_blank.GetInput("diffuse_color_constant").Get()) == pytest.approx((0.4, 0.1, 0.0))
+
+    stage.GetRootLayer().Save()
+    world = msd.from_file(str(usda_path))
+    mats = {k.rsplit("/", 2)[-2]: m for k, m in world.assets.materials.items()}
+    assert mats["MatMix"].layers
+    assert mats["MatPart"].layers
+    assert mats["MatCut"].alpha_mode == msd.AlphaMode.mask(0.3333)
+    assert mats["MatGlow"].emissive_intensity == pytest.approx(10.0)
+
+
+def test_normalize_scaled_lights_reduces_cm_scaled_area_light(tmp_path: Path) -> None:
+    from pxr import UsdLux
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    xf = UsdGeom.Xform.Define(stage, "/World/Lamp")
+    xf.AddScaleOp().Set((0.01, 0.01, 0.01))
+    rect = UsdLux.RectLight.Define(stage, "/World/Lamp/RectLight")
+    rect.CreateIntensityAttr().Set(400000.0)
+    unscaled = UsdLux.RectLight.Define(stage, "/World/SunRect")
+    unscaled.CreateIntensityAttr().Set(400000.0)
+
+    assert normalize_scaled_lights(stage) == 1
+    assert rect.GetIntensityAttr().Get() == pytest.approx(60000.0)
+    assert unscaled.GetIntensityAttr().Get() == pytest.approx(400000.0)
+
+
+def test_assets_resolve_http_deps_mdl_imports_and_remote_refs(tmp_path: Path, monkeypatch) -> None:
+    cache_dir = tmp_path / "cache"
+    usd_local = cache_dir / "Assets/Isaac/6.2/Isaac/Props/test.usd"
+    usd_local.parent.mkdir(parents=True, exist_ok=True)
+    host = "https://assets.simready.cn"
+
+    assert (
+        dep_to_cache_url(
+            "https://simready-cn.s3.oss-cn-shanghai.aliyuncs.com/Assets/a.png",
+            usd_local,
+            cache_dir,
+            host,
+        )
+        == "https://assets.simready.cn/Assets/a.png"
+    )
+
+    mdl_file = tmp_path / "Child.mdl"
+    mdl_file.write_text(
+        "using .::OmniUe4Base import *;\n"
+        "using .::SharedHelper import *;\n"
+        'texture_2d("./Textures/a.png", ::tex::gamma_srgb)\n',
+        encoding="utf-8",
+    )
+    assert _mdl_texture_deps(mdl_file) == ["./Textures/a.png", "./SharedHelper.mdl"]
+
+    local_ref_target = tmp_path / "downloaded.usd"
+    local_ref_target.write_text("#usda 1.0\n", encoding="utf-8")
+    monkeypatch.setenv("MOTRIX_ISAAC_ASSET_CACHE", str(cache_dir))
+    monkeypatch.setattr(
+        "fasim_motrix.assets.download_isaac_asset_tree",
+        lambda url, cdir: local_ref_target,
+    )
+
+    stage = Usd.Stage.CreateInMemory()
+    prim = UsdGeom.Xform.Define(stage, "/World/Prop").GetPrim()
+    prim.GetReferences().AddReference("https://assets.simready.cn/Assets/Prop.usd")
+    assert reference_asset_paths(prim) == ["https://assets.simready.cn/Assets/Prop.usd"]
+    stats = mount_fasim_cloud_assets(stage)
+    assert stats["https_rewritten"] == 1
+    assert reference_asset_paths(prim) == [local_ref_target.as_posix()]
+
+
+def test_resolve_fasim_rel_url_prefers_local_cache_before_http(tmp_path: Path, monkeypatch) -> None:
+    cache_dir = tmp_path / "cache"
+    rel = "Isaac/Environments/Simple_Warehouse/warehouse_with_forklifts.usd"
+    expected_url = "https://assets.simready.cn/Assets/Isaac/6.2/" + rel
+    local_file = cache_path_for_url(expected_url, cache_dir)
+    local_file.parent.mkdir(parents=True, exist_ok=True)
+    local_file.write_text("#usda 1.0\n", encoding="utf-8")
+
+    def _fail_http(*_args, **_kwargs):
+        raise AssertionError("http_exists should not be called when cached file exists")
+
+    monkeypatch.setattr("fasim_motrix.assets.http_exists", _fail_http)
+    assert resolve_fasim_rel_url(rel, [], cache_dir=cache_dir) == expected_url

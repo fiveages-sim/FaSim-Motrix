@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import os
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -16,15 +18,24 @@ import numpy as np
 from fasim_motrix import log
 from fasim_motrix.camera import apply_isaac_camera
 from fasim_motrix.chassis import ChassisBridge, ChassisHostHandle, prestart_chassis_host
+from fasim_motrix.nav2 import Nav2HostProcess
 from fasim_motrix.paths import default_fasim_root, discover_envs
 from fasim_motrix.pipeline import load_prepared
 from fasim_motrix.pose import wrap_revolute_dof_pos
 from fasim_motrix.profile import RobotProfile
 from fasim_motrix.ros2 import (
     apply_commands_from_buffers,
+    init_command_buffers_from_state,
     resolve_ros2_setup,
     setup_ros2_control,
     sync_state_to_buffers,
+)
+from fasim_motrix.scene_bridge import SceneBridgeServer, default_scene_socket_path
+from fasim_motrix.scene_query import MotrixSceneQuery
+from fasim_motrix.usd_launch import (
+    UsdNavigationConfig,
+    is_world_env_usd,
+    read_usd_navigation_config,
 )
 
 _UNSET_FSM = object()
@@ -42,6 +53,35 @@ def _variant_cli_to_dict(profile: RobotProfile, args: Any) -> dict[str, str | No
             if out.get(name) is None:
                 out[name] = str(ee)
     return out
+
+
+def _resolve_render_quality(args: Any) -> str:
+    """Resolve RenderApp preset from CLI ``--render-quality`` or env var."""
+    raw = str(
+        getattr(args, "render_quality", "")
+        or os.environ.get("FASIM_MOTRIX_RENDER_QUALITY", "")
+        or "quality"
+    ).strip().lower()
+    if raw not in ("quality", "performance"):
+        raise ValueError(
+            f"unknown render quality {raw!r}; expected 'quality' or 'performance'"
+        )
+    return raw
+
+
+def _resolve_render_fps(args: Any) -> float:
+    """Resolve target RenderApp display FPS from CLI ``--render-fps`` or env var."""
+    fps = float(getattr(args, "render_fps", 0.0) or 0.0)
+    if fps <= 0.0:
+        raw_env = os.environ.get("FASIM_MOTRIX_RENDER_FPS", "").strip()
+        if raw_env:
+            try:
+                fps = float(raw_env)
+            except ValueError:
+                fps = 60.0
+    if fps <= 0.0:
+        fps = 60.0
+    return max(1.0, min(240.0, fps))
 
 
 def resolve_usd_path(profile: RobotProfile, args: Any) -> tuple[Path, bool]:
@@ -64,8 +104,10 @@ def resolve_usd_path(profile: RobotProfile, args: Any) -> tuple[Path, bool]:
     if profile.default_env and profile.default_env in envs and not getattr(args, "usd", None):
         return envs[profile.default_env].resolve(), True
 
-    usd_path = (getattr(args, "usd", None) or spec.robot_usd).expanduser().resolve()
-    return usd_path, False
+    explicit_usd = getattr(args, "usd", None)
+    usd_path = (explicit_usd or spec.robot_usd).expanduser().resolve()
+    env_mode = is_world_env_usd(usd_path) if explicit_usd is not None else False
+    return usd_path, env_mode
 
 
 # Default PiP order: left hand → head → right hand.
@@ -86,7 +128,8 @@ _PIP_CAMERA_PREFERRED = (
 # Slot labels follow the default camera roles (not screen position).
 _PIP_SLOT_LABELS = ("Left", "Head", "Right")
 _PIP_MAX = 3
-_PIP_LAYOUTS = ("vertical", "horizontal")
+_PIP_CAMERA_OFF = "off"
+_PIP_LAYOUTS = ("vertical", "horizontal", "off")
 
 
 def list_scene_camera_names(model) -> list[str]:
@@ -178,17 +221,34 @@ class PipCameraPanel:
         self._layout = layout if layout in _PIP_LAYOUTS else "vertical"
         self._layout_select = layout_select
         self._pip_views = {k: list(v) for k, v in (pip_views or {}).items()}
-        inactive = "horizontal" if self._layout == "vertical" else "vertical"
-        for vp in self._pip_views.get(inactive, ()):
-            try:
-                self._render.hide(vp)
-            except Exception as exc:
-                print(f"camera viewport hide ({inactive}): {exc}")
+        if self._layout == "off":
+            for layout_key, views in self._pip_views.items():
+                for vp in views:
+                    try:
+                        self._render.hide(vp)
+                    except Exception as exc:
+                        print(f"camera viewport hide ({layout_key}): {exc}")
+        else:
+            inactive = "horizontal" if self._layout == "vertical" else "vertical"
+            for vp in self._pip_views.get(inactive, ()):
+                try:
+                    self._render.hide(vp)
+                except Exception as exc:
+                    print(f"camera viewport hide ({inactive}): {exc}")
+            for i, vp in enumerate(self._pip_views.get(self._layout, ())):
+                if i < len(self._current) and self._current[i] == _PIP_CAMERA_OFF:
+                    try:
+                        self._render.hide(vp)
+                    except Exception as exc:
+                        print(f"camera viewport[{i}] hide: {exc}")
         slots = ", ".join(
             f"{_PIP_SLOT_LABELS[i] if i < len(_PIP_SLOT_LABELS) else f'slot{i}'}={name}"
             for i, name in enumerate(initial_names)
         )
-        self.summary = f"{self._layout} [{slots}]" if slots else ""
+        if self._layout == "off":
+            self.summary = "off"
+        else:
+            self.summary = f"{self._layout} [{slots}]" if slots else ""
         if log_summary and self.summary:
             log.detail("pip", self.summary)
 
@@ -196,16 +256,20 @@ class PipCameraPanel:
         layout = layout if layout in _PIP_LAYOUTS else "vertical"
         if layout == self._layout:
             return
-        for vp in self._pip_views.get(self._layout, ()):
-            try:
-                self._render.hide(vp)
-            except Exception as exc:
-                print(f"camera viewport hide ({self._layout}): {exc}")
-        for vp in self._pip_views.get(layout, ()):
-            try:
-                self._render.show(vp)
-            except Exception as exc:
-                print(f"camera viewport show ({layout}): {exc}")
+        if self._layout != "off":
+            for vp in self._pip_views.get(self._layout, ()):
+                try:
+                    self._render.hide(vp)
+                except Exception as exc:
+                    print(f"camera viewport hide ({self._layout}): {exc}")
+        if layout != "off":
+            for i, vp in enumerate(self._pip_views.get(layout, ())):
+                if i < len(self._current) and self._current[i] == _PIP_CAMERA_OFF:
+                    continue
+                try:
+                    self._render.show(vp)
+                except Exception as exc:
+                    print(f"camera viewport show ({layout}): {exc}")
         self._layout = layout
         print(f"camera pip layout: {layout}")
 
@@ -221,6 +285,18 @@ class PipCameraPanel:
                 break
             name = getattr(sel, "value", None)
             if not name or name == self._current[i]:
+                continue
+            prev = self._current[i]
+            if name == _PIP_CAMERA_OFF:
+                if self._layout != "off":
+                    views = self._pip_views.get(self._layout, ())
+                    if i < len(views):
+                        try:
+                            self._render.hide(views[i])
+                        except Exception as exc:
+                            print(f"camera viewport[{i}] -> off: {exc}")
+                self._current[i] = _PIP_CAMERA_OFF
+                print(f"camera viewport[{i}]: off")
                 continue
             if name not in self._available:
                 continue
@@ -241,6 +317,13 @@ class PipCameraPanel:
                         active_ok = False
             if not active_ok:
                 continue
+            if prev == _PIP_CAMERA_OFF and self._layout != "off":
+                views = self._pip_views.get(self._layout, ())
+                if i < len(views):
+                    try:
+                        self._render.show(views[i])
+                    except Exception as exc:
+                        print(f"camera viewport[{i}] show ({self._layout}): {exc}")
             self._current[i] = str(name)
             print(f"camera viewport[{i}]: {name}")
 
@@ -354,6 +437,7 @@ def _build_render_blueprint(
                     options=list(_PIP_LAYOUTS),
                     value=layout_default,
                 )
+                slot_options = [*available, _PIP_CAMERA_OFF]
                 for i, cam_name in enumerate(initial[:_PIP_MAX]):
                     label = (
                         _PIP_SLOT_LABELS[i]
@@ -362,7 +446,7 @@ def _build_render_blueprint(
                     )
                     default = cam_name if cam_name in available else available[0]
                     select_states.append(
-                        ui.Select(label, options=list(available), value=default)
+                        ui.Select(label, options=slot_options, value=default)
                     )
                     if camera_indices and default in camera_indices:
                         cam_idx = int(camera_indices[default])
@@ -439,6 +523,46 @@ def set_gripper_ctrl(model, data, grip: float, *, actuator_suffix: str = "grippe
     print(f"gripper ctrl -> {grip}  ({name})")
 
 
+def _apply_initial_joint_state(
+    model,
+    data,
+    profile: RobotProfile,
+    *,
+    log_details: bool = True,
+) -> None:
+    initial_positions = getattr(profile, "initial_joint_positions", None) or {}
+    if initial_positions:
+        applied: list[str] = []
+        for key, value in initial_positions.items():
+            joint = next(
+                (
+                    model.get_joint(name)
+                    for name in model.joint_names
+                    if name.rsplit("/", 1)[-1] == key
+                ),
+                None,
+            )
+            if joint is None:
+                continue
+            try:
+                joint.set_dof_pos(data, np.array([float(value)], dtype=np.float32))
+            except Exception:
+                continue
+            for actuator_name in model.actuator_names:
+                leaf = actuator_name.rsplit("/", 1)[-1]
+                if leaf in (f"{key}_actuator", key) or leaf.startswith(f"{key}_actuator"):
+                    try:
+                        model.get_actuator(actuator_name).set_ctrl(data, float(value))
+                    except Exception:
+                        pass
+            applied.append(f"{key}={float(value):g}")
+        if applied and log_details:
+            log.detail("joints", "initial: " + ", ".join(applied))
+    n_wrap = wrap_revolute_dof_pos(model, data)
+    if n_wrap and log_details:
+        print(f"wrapped {n_wrap} revolute DoF(s) into (-π, π]")
+
+
 def run_session(profile: RobotProfile, args: Any) -> None:
     """Load profile, optionally host ros2_control, and step / render."""
     fasim_root = Path(getattr(args, "fasim_root", None) or default_fasim_root())
@@ -480,6 +604,8 @@ def run_session(profile: RobotProfile, args: Any) -> None:
 
     mcm = mapping = buffers = companions = None
     chassis = None
+    nav2_proc: Nav2HostProcess | None = None
+    scene_bridge: SceneBridgeServer | None = None
     prestarted_chassis: ChassisHostHandle | None = None
     ros2_panel = None
     gizmo_panel = None
@@ -492,7 +618,10 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 namespace=chassis_ns,
             )
 
-        env_label = getattr(args, "env", None) or profile.default_env or "-"
+        env_label = (
+            getattr(args, "env", None)
+            or (usd_path.stem if getattr(args, "usd", None) else (profile.default_env or "-"))
+        )
         log.stage(
             "Scene",
             f"{profile.key} (env={env_label}, mode={'env' if env_mode else 'robot'})",
@@ -523,37 +652,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
         )
 
         data = mx.SceneData(model)
-        initial_positions = getattr(profile, "initial_joint_positions", None) or {}
-        if initial_positions:
-            applied: list[str] = []
-            for key, value in initial_positions.items():
-                joint = next(
-                    (
-                        model.get_joint(name)
-                        for name in model.joint_names
-                        if name.rsplit("/", 1)[-1] == key
-                    ),
-                    None,
-                )
-                if joint is None:
-                    continue
-                try:
-                    joint.set_dof_pos(data, np.array([float(value)], dtype=np.float32))
-                except Exception:
-                    continue
-                for actuator_name in model.actuator_names:
-                    leaf = actuator_name.rsplit("/", 1)[-1]
-                    if leaf in (f"{key}_actuator", key) or leaf.startswith(f"{key}_actuator"):
-                        try:
-                            model.get_actuator(actuator_name).set_ctrl(data, float(value))
-                        except Exception:
-                            pass
-                applied.append(f"{key}={float(value):g}")
-            if applied:
-                log.detail("joints", "initial: " + ", ".join(applied))
-        n_wrap = wrap_revolute_dof_pos(model, data)
-        if n_wrap:
-            print(f"wrapped {n_wrap} revolute DoF(s) into (-π, π]")
+        _apply_initial_joint_state(model, data, profile, log_details=True)
         if getattr(args, "grip", None) is not None and not want_ros2:
             set_gripper_ctrl(model, data, float(args.grip))
 
@@ -587,6 +686,36 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 prestarted_host=prestarted_chassis,
             )
             prestarted_chassis = None
+
+        nav2_cli = getattr(args, "nav2", None)
+        usd_nav = (
+            read_usd_navigation_config(usd_path, robot_prim_name=profile.robot_prim_name)
+            if want_ros2
+            else None
+        )
+        want_nav2 = want_ros2 and (
+            nav2_cli is True or (nav2_cli is None and usd_nav is not None and usd_nav.enabled)
+        )
+        if want_nav2:
+            nav_cfg = usd_nav if usd_nav is not None else UsdNavigationConfig(enabled=True)
+            nav_updates: dict[str, Any] = {"enabled": True}
+            nav2_map = getattr(args, "nav2_map", "") or ""
+            if nav2_map:
+                nav_updates["map_path"] = str(Path(nav2_map).expanduser().resolve())
+            nav2_profile = getattr(args, "nav2_profile", "") or ""
+            if nav2_profile:
+                nav_updates["nav2_profile"] = str(nav2_profile).strip()
+            if getattr(args, "nav2_rviz", False):
+                nav_updates["use_rviz"] = True
+            elif getattr(args, "headless", False):
+                nav_updates["use_rviz"] = False
+            nav_cfg = dataclasses.replace(nav_cfg, **nav_updates)
+            nav2_proc = Nav2HostProcess(
+                nav_cfg,
+                robot_stem=profile.key,
+                setup_bash=resolve_ros2_setup(getattr(args, "ros2_setup", "") or ""),
+            )
+
         if want_ros2:
             ros2_dt = time.perf_counter() - t_ros2
 
@@ -642,14 +771,52 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             if chassis is not None:
                 chassis.apply_and_publish(sim_t)
 
+        data_lock = threading.Lock()
+        sim_t_box = [0.0]
+
+        def _reset_simulation() -> None:
+            data.reset(model)
+            _apply_initial_joint_state(model, data, profile, log_details=False)
+            model.forward_kinematic(data)
+            if mcm is not None and mapping is not None and buffers is not None:
+                sync_state_to_buffers(mapping, buffers, data)
+                init_command_buffers_from_state(buffers)
+            if chassis is not None:
+                chassis.reset_state()
+
+        def _step_once() -> None:
+            with data_lock:
+                sim_t_box[0] += dt
+                _control_step(sim_t_box[0])
+                model.step(data)
+
+        want_scene_socket = (not bool(getattr(args, "no_scene_socket", False))) and (
+            want_ros2 or bool(getattr(args, "scene_socket", ""))
+        )
+        if want_scene_socket:
+            raw_sock = str(getattr(args, "scene_socket", "") or "").strip()
+            sock_path = Path(raw_sock).expanduser() if raw_sock else default_scene_socket_path()
+            scene_query = MotrixSceneQuery(model, usd_path)
+            scene_bridge = SceneBridgeServer(
+                socket_path=sock_path,
+                model=model,
+                data=data,
+                query=scene_query,
+                data_lock=data_lock,
+                reset_fn=_reset_simulation,
+                sim_time_fn=lambda: sim_t_box[0],
+                dt=dt,
+                robot_key=profile.key,
+                usd_path=str(usd_path),
+            )
+
         if getattr(args, "headless", False):
             _startup_summary()
             step = 0
-            sim_t = dt
             while max_steps is None or step < max_steps:
-                _control_step(sim_t)
-                model.step(data)
-                sim_t += dt
+                _step_once()
+                if scene_bridge is not None:
+                    scene_bridge.drain_actions(_step_once)
                 step += 1
             if getattr(args, "grip", None) is not None or want_ros2:
                 q = np.asarray(data.dof_pos).reshape(-1)
@@ -735,8 +902,14 @@ def run_session(profile: RobotProfile, args: Any) -> None:
         try:
             t_render0 = time.perf_counter()
             render_log_level = "warn" if log.is_debug() else "error"
+            render_quality = _resolve_render_quality(args)
+            render_fps = _resolve_render_fps(args)
             with mx.render.RenderApp(render_log_level, blueprint=blueprint) as render:
-                render_settings = mx.render.RenderSettings.quality()
+                render_settings = (
+                    mx.render.RenderSettings.performance()
+                    if render_quality == "performance"
+                    else mx.render.RenderSettings.quality()
+                )
                 render.launch(model, render_settings=render_settings)
                 cam_ok = apply_isaac_camera(render, usd_path)
                 if use_pip and initial_pips:
@@ -761,7 +934,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                         render, model, ros2_ui_state, frames=ros2_task_frames
                     )
                 render_startup_dt = time.perf_counter() - t_render0
-                log.stage("Render", f"ready in {render_startup_dt:.1f}s")
+                log.stage("Render", f"ready in {render_startup_dt:.1f}s ({render_quality}, {render_fps:g} fps)")
                 if cam_ok:
                     log.detail("camera", f"Isaac Perspective ({usd_path.name})")
                 else:
@@ -782,8 +955,10 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 _startup_summary(render_startup_dt)
                 # Decouple physics from render like Isaac: many phys steps per
                 # display frame so wall physics Hz can track authored dt (e.g. 200).
-                render_fps = 60.0
                 render_dt = 1.0 / render_fps
+                # Allow physics catch-up up to 50 ms/frame (10 steps @ 200 Hz) so
+                # slower quality frames (~25 ms) do not drop wall time and cap RTF.
+                max_catchup_dt = max(render_dt, 0.05)
                 # FASIM_MOTRIX_PERF_LOG=1 prints frame-gap breakdowns + FSM
                 # changes, to tell UI stalls from control / render stalls.
                 perf_log = os.environ.get("FASIM_MOTRIX_PERF_LOG", "").strip().lower() not in (
@@ -801,41 +976,41 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 phys_remain = dt
                 phys_t0 = time.monotonic()
                 step = 0
-                sim_t = 0.0
                 if stats_panel is not None:
                     stats_panel.reset()
                 while not render.is_closed and (max_steps is None or step < max_steps):
                     render_t0 = time.monotonic()
                     frame_gap = render_t0 - last_frame_start
                     last_frame_start = render_t0
-                    phys_remain += min(render_t0 - phys_t0, render_dt)
+                    phys_remain += min(render_t0 - phys_t0, max_catchup_dt)
                     phys_t0 = render_t0
                     ctrl_t0 = time.perf_counter()
                     frame_steps = 0
                     while phys_remain >= dt and (
                         max_steps is None or step < max_steps
                     ):
-                        sim_t += dt
+                        _step_once()
                         step += 1
                         frame_steps += 1
-                        _control_step(sim_t)
-                        model.step(data)
                         phys_remain -= dt
+                    if scene_bridge is not None:
+                        scene_bridge.drain_actions(_step_once)
                     ctrl_dt = time.perf_counter() - ctrl_t0
                     poll_dt = 0.0
                     if ros2_panel is not None:
                         poll_t0 = time.perf_counter()
                         ros2_panel.poll()
                         poll_dt = time.perf_counter() - poll_t0
-                    if gizmo_panel is not None:
-                        gizmo_panel.poll(data)
-                    sync_t0 = time.perf_counter()
-                    render.sync(data)
-                    sync_dt = time.perf_counter() - sync_t0
+                    with data_lock:
+                        if gizmo_panel is not None:
+                            gizmo_panel.poll(data)
+                        sync_t0 = time.perf_counter()
+                        render.sync(data)
+                        sync_dt = time.perf_counter() - sync_t0
                     if pip_panel is not None:
                         pip_panel.poll()
                     if stats_panel is not None:
-                        stats_panel.tick(step, sim_t)
+                        stats_panel.tick(step, sim_t_box[0])
                     if perf_log:
                         fsm = (ros2_ui_state or {}).get("fsm")
                         if fsm != last_perf_fsm:
@@ -871,6 +1046,16 @@ def run_session(profile: RobotProfile, args: Any) -> None:
         except (KeyboardInterrupt, mx.render.RenderClosedError):
             pass
     finally:
+        if scene_bridge is not None:
+            try:
+                scene_bridge.close()
+            except Exception as exc:
+                print(f"scene-rpc: stop failed: {exc}")
+        if nav2_proc is not None:
+            try:
+                nav2_proc.stop()
+            except Exception as exc:
+                print(f"nav2: stop failed: {exc}")
         if prestarted_chassis is not None:
             try:
                 prestarted_chassis.close()

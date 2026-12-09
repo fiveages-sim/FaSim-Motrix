@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     args, ros_argv = parser.parse_known_args(argv)
 
     import rclpy
+    from builtin_interfaces.msg import Time as TimeMsg
     from geometry_msgs.msg import TransformStamped, Twist
     from nav_msgs.msg import Odometry
     from rclpy.node import Node
@@ -51,13 +52,30 @@ def main(argv: list[str] | None = None) -> int:
     odom_pub = node.create_publisher(Odometry, args.odom_topic, 10)
 
     cmd_lock = threading.Lock()
+    send_lock = threading.Lock()
     cmd = [0.0, 0.0, 0.0]
+    connected = False
+
+    def push_cmd() -> bool:
+        if not connected:
+            return True
+        with cmd_lock:
+            payload = (
+                json.dumps({"cmd": [cmd[0], cmd[1], cmd[2]]}, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+        with send_lock:
+            try:
+                sock.sendall(payload)
+                return True
+            except OSError:
+                return False
 
     def on_cmd(msg: Twist) -> None:
         with cmd_lock:
             cmd[0] = float(msg.linear.x)
             cmd[1] = float(msg.linear.y)
             cmd[2] = float(msg.angular.z)
+        push_cmd()
 
     qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
     node.create_subscription(Twist, args.cmd_vel_topic, on_cmd, qos)
@@ -80,6 +98,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     sock.settimeout(0.05)
+    connected = True
+    # Spin ROS continuously in a dedicated thread so /clock (200 Hz) never starves
+    # /cmd_vel delivery behind decimated socket recv wakeups.
+    spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+    spin_thread.start()
     buf = bytearray()
     node.get_logger().info(
         f"chassis bridge connected; TF {args.world_frame}->{args.odom_frame}->"
@@ -88,15 +111,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.0)
             try:
                 chunk = sock.recv(4096)
             except socket.timeout:
-                chunk = b""
+                continue
             except OSError:
                 break
-            if chunk:
-                buf.extend(chunk)
+            if not chunk:
+                break
+            buf.extend(chunk)
             while True:
                 nl = buf.find(b"\n")
                 if nl < 0:
@@ -109,13 +132,16 @@ def main(argv: list[str] | None = None) -> int:
                     msg = json.loads(line.decode("utf-8"))
                 except json.JSONDecodeError:
                     continue
-                sim_t = float(msg.get("t", 0.0))
+                sim_t = max(0.0, float(msg.get("t", 0.0)))
                 pose = msg.get("p") or [0, 0, 0, 0, 0, 0, 1]
                 twist = msg.get("v") or [0, 0, 0, 0, 0, 0]
                 # Stamp from sim time so TF is valid under use_sim_time=/clock.
-                stamp = node.get_clock().now().to_msg()
-                stamp.sec = int(sim_t)
-                stamp.nanosec = int((sim_t - int(sim_t)) * 1e9)
+                sec = int(sim_t)
+                nsec = int(round((sim_t - sec) * 1e9))
+                if nsec >= 1_000_000_000:
+                    sec += 1
+                    nsec -= 1_000_000_000
+                stamp = TimeMsg(sec=sec, nanosec=nsec)
 
                 world_odom = TransformStamped()
                 world_odom.header.stamp = stamp
@@ -156,17 +182,12 @@ def main(argv: list[str] | None = None) -> int:
                 odom.twist.twist.angular.z = float(twist[5])
                 odom_pub.publish(odom)
 
-                with cmd_lock:
-                    out = {"cmd": [cmd[0], cmd[1], cmd[2]]}
-                try:
-                    sock.sendall((json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"))
-                except OSError:
+                if not push_cmd():
                     raise SystemExit(0)
-            if not chunk:
-                time.sleep(0.001)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
+        connected = False
         try:
             sock.close()
         except OSError:
@@ -174,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+        spin_thread.join(timeout=1.0)
     return 0
 
 

@@ -133,6 +133,8 @@ class ChassisConfig:
     up_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
     # Optional motor torque assist on top of set_dof_vel (usually leave 0).
     wheel_vel_kp: float = 0.0
+    # Decimate odom/TF socket publishing (Hz); 0 publishes every physics step.
+    state_publish_hz: float = 100.0
 
 
 def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
@@ -241,6 +243,7 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
             raw.get("caster_steer_frictionloss", 0.0)
         ),
         wheel_velocity_gain=float(raw.get("wheel_velocity_gain", 50.0)),
+        state_publish_hz=float(raw.get("state_publish_hz", 100.0)),
     )
 
 
@@ -858,6 +861,7 @@ class ChassisBridge:
         self._cmd_filt = np.zeros(3, dtype=np.float64)
         self._cmd_slew = np.zeros(3, dtype=np.float64)
         self._last_sim_t: float | None = None
+        self._last_pub_sim_t: float | None = None
         self._buf = bytearray()
         self._setup_bash = setup_bash or resolve_ros2_setup("")
         self._wheel_geometry = self._build_wheel_geometry()
@@ -1126,6 +1130,18 @@ class ChassisBridge:
         elif self.config.virtual_omni:
             self._apply_virtual_omni(dt)
 
+        pub_hz = float(getattr(self.config, "state_publish_hz", 0.0))
+        sim_t_f = float(sim_t)
+        should_publish = (
+            pub_hz <= 0.0
+            or self._last_pub_sim_t is None
+            or sim_t_f < self._last_pub_sim_t
+            or (sim_t_f - self._last_pub_sim_t) >= (1.0 / pub_hz) - 1e-6
+        )
+        if not should_publish:
+            return
+        self._last_pub_sim_t = sim_t_f
+
         pose = np.asarray(self.base_link.get_pose(self.data), dtype=np.float64)
         foot_xyz, foot_q = footprint_pose_from_base(
             pose[:3],
@@ -1135,7 +1151,7 @@ class ChassisBridge:
         )
         lin = np.asarray(self.base_link.get_linear_velocity(self.data), dtype=np.float64)
         ang = np.asarray(self.base_link.get_angular_velocity(self.data), dtype=np.float64)
-        self._send_state(sim_t, np.concatenate([foot_xyz, foot_q]), np.concatenate([lin[:3], ang[:3]]))
+        self._send_state(sim_t_f, np.concatenate([foot_xyz, foot_q]), np.concatenate([lin[:3], ang[:3]]))
 
     def _filter_and_slew_cmd(self, dt: float) -> None:
         tau = max(0.0, float(self.config.cmd_tau))
@@ -1241,6 +1257,29 @@ class ChassisBridge:
             fb.set_local_angular_velocity(
                 self.data, np.array([0.0, 0.0, new_wz], dtype=np.float32)
             )
+
+    def reset_state(self) -> None:
+        """Clear slew/filter/swerve state and drain stale cmd_vel after sim reset."""
+        self._cmd[:] = 0.0
+        self._cmd_filt[:] = 0.0
+        self._cmd_slew[:] = 0.0
+        self._last_sim_t = None
+        self._last_pub_sim_t = None
+        self._swerve_prev_pos = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_prev_vel = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_prev_cmd_vel = [0.0, 0.0, 0.0, 0.0]
+        self._swerve_has_prev = False
+        self._buf.clear()
+        if self._conn is not None:
+            try:
+                while True:
+                    chunk = self._conn.recv(4096)
+                    if not chunk:
+                        break
+            except BlockingIOError:
+                pass
+            except OSError:
+                pass
 
     def close(self) -> None:
         if self._conn is not None:

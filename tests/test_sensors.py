@@ -252,6 +252,127 @@ def test_pip_camera_panel_uses_docked_viewports_and_syncs_layouts() -> None:
     assert fake_render.shown == ["h0", "h1", "h2"]
 
 
+def test_pip_camera_panel_supports_layout_off_and_per_slot_off() -> None:
+    class _FakeRender:
+        def __init__(self) -> None:
+            self.hidden: list[str] = []
+            self.shown: list[str] = []
+            self.bindings: list[tuple[str, str]] = []
+
+        def hide(self, view: str) -> None:
+            self.hidden.append(view)
+
+        def show(self, view: str) -> None:
+            self.shown.append(view)
+
+        def set_viewport_camera(self, view: str, camera: str) -> None:
+            self.bindings.append((view, camera))
+
+    fake_render = _FakeRender()
+    fake_model = SimpleNamespace(
+        cameras={
+            "head_camera": "cam_head",
+            "left_hand_camera": "cam_left",
+            "body_camera1": "cam_body1",
+            "body_camera2": "cam_body2",
+        }
+    )
+    select_states = [
+        SimpleNamespace(value="head_camera"),
+        SimpleNamespace(value="body_camera1"),
+        SimpleNamespace(value="body_camera2"),
+    ]
+    layout_select = SimpleNamespace(value="vertical")
+    pip_views = {
+        "vertical": ["v0", "v1", "v2"],
+        "horizontal": ["h0", "h1", "h2"],
+    }
+
+    panel = PipCameraPanel(
+        fake_render,
+        fake_model,
+        initial_names=["head_camera", "body_camera1", "body_camera2"],
+        available=["head_camera", "left_hand_camera", "body_camera1", "body_camera2"],
+        pip_views=pip_views,
+        select_states=select_states,
+        layout="vertical",
+        layout_select=layout_select,
+    )
+
+    # Turning slot 1 off hides only v1.
+    fake_render.hidden.clear()
+    fake_render.shown.clear()
+    select_states[1].value = "off"
+    panel.poll()
+    assert fake_render.hidden == ["v1"]
+    assert fake_render.shown == []
+
+    # Switching layout to horizontal keeps slot 1 hidden (shows only h0 and h2).
+    fake_render.hidden.clear()
+    fake_render.shown.clear()
+    layout_select.value = "horizontal"
+    panel.poll()
+    assert fake_render.hidden == ["v0", "v1", "v2"]
+    assert fake_render.shown == ["h0", "h2"]
+
+    # Re-enabling slot 1 binds both layouts and shows h1.
+    fake_render.hidden.clear()
+    fake_render.shown.clear()
+    fake_render.bindings.clear()
+    select_states[1].value = "left_hand_camera"
+    panel.poll()
+    assert fake_render.bindings == [("v1", "cam_left"), ("h1", "cam_left")]
+    assert fake_render.shown == ["h1"]
+
+    # Turning Layout to "off" hides all active views, and switching back to
+    # "vertical" (after turning slot 2 off) only shows non-off slots.
+    fake_render.hidden.clear()
+    fake_render.shown.clear()
+    layout_select.value = "off"
+    panel.poll()
+    assert fake_render.hidden == ["h0", "h1", "h2"]
+    assert fake_render.shown == []
+
+    select_states[2].value = "off"
+    panel.poll()  # already layout=off, no hide/show while off
+
+    fake_render.hidden.clear()
+    fake_render.shown.clear()
+    layout_select.value = "vertical"
+    panel.poll()
+    assert fake_render.hidden == []
+    assert fake_render.shown == ["v0", "v1"]
+
+    # Starting with layout="off" hides all views in all layouts.
+    off_render = _FakeRender()
+    off_panel = PipCameraPanel(
+        off_render,
+        fake_model,
+        initial_names=["head_camera", "body_camera1"],
+        available=["head_camera", "body_camera1"],
+        pip_views={"vertical": ["v0", "v1"], "horizontal": ["h0", "h1"]},
+        select_states=[SimpleNamespace(value="head_camera"), SimpleNamespace(value="body_camera1")],
+        layout="off",
+        layout_select=SimpleNamespace(value="off"),
+    )
+    assert off_render.hidden == ["v0", "v1", "h0", "h1"]
+    assert off_panel.summary == "off"
+
+    # Blueprint and CLI both expose "off".
+    _bp, sels, lay_sel, *_ = _build_render_blueprint(
+        ["head_camera", "body_camera1"],
+        ["head_camera", "body_camera1"],
+        camera_indices={"head_camera": 0, "body_camera1": 1},
+        pip_layout="off",
+    )
+    assert lay_sel.value == "off"
+    assert "off" in lay_sel.options
+    assert all("off" in s.options for s in sels)
+
+    args = _build_run_parser(load_profile("fiveages_w2")).parse_args(["--pip-layout", "off"])
+    assert args.pip_layout == "off"
+
+
 @pytest.mark.skipif(
     not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
     reason="windowed RenderApp requires DISPLAY or WAYLAND_DISPLAY",

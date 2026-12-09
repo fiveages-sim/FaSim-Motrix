@@ -150,18 +150,27 @@ _BUILTIN_MDLS = frozenset(
 
 
 def _mdl_texture_deps(mdl_path: Path) -> list[str]:
-    """Return relative/file texture paths referenced inside an MDL file."""
+    """Return relative/file texture and local MDL module paths referenced in an MDL file."""
     import re
 
     try:
         text = mdl_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
-    return [
+    deps = [
         match
         for match in re.findall(r'texture_(?:2d|3d|cube|ptex)\(\s*"([^"]+)"', text)
         if match and not match.startswith("::")
     ]
+    for mod in re.findall(r'(?:using|import)\s+\.::([A-Za-z0-9_.:]+)', text):
+        rel_mod = mod.split("::")[0]
+        fname = f"{rel_mod}.mdl"
+        if fname.lower() in _BUILTIN_MDLS or rel_mod in {"OmniUe4Base", "OmniUe4Function"}:
+            continue
+        candidate = f"./{fname}"
+        if candidate not in deps:
+            deps.append(candidate)
+    return deps
 
 
 def dep_to_cache_url(dep_s: str, local: Path, cache_dir: Path, host: str) -> str | None:
@@ -173,6 +182,8 @@ def dep_to_cache_url(dep_s: str, local: Path, cache_dir: Path, host: str) -> str
         return None
     if any(token in lower for token in ("/instances_newton.", "/instances_mujoco.")):
         return None
+    if raw.startswith(("http://", "https://")):
+        return to_public_cdn(raw)
 
     cache_root = cache_dir.resolve()
     candidate = Path(raw)
@@ -237,12 +248,20 @@ def candidate_asset_roots(root: str, fallbacks: list[str]) -> list[str]:
     return roots
 
 
-def resolve_fasim_rel_url(rel: str, fallbacks: list[str]) -> str | None:
+def resolve_fasim_rel_url(
+    rel: str,
+    fallbacks: list[str],
+    *,
+    cache_dir: Path | None = None,
+) -> str | None:
     root = default_isaac_asset_root()
+    cdir = cache_dir if cache_dir is not None else isaac_asset_cache_dir()
     tried: list[str] = []
     for candidate_root in candidate_asset_roots(root, fallbacks):
         full = to_public_cdn(join_asset_root(candidate_root, rel))
         tried.append(full)
+        if cache_path_for_url(full, cdir).is_file():
+            return full
         if http_exists(full):
             return full
     print(f"asset: no reachable URL for {rel!r}; tried: {', '.join(tried)}")
@@ -262,6 +281,19 @@ def payload_asset_paths(prim) -> list[str]:
     return paths
 
 
+def reference_asset_paths(prim) -> list[str]:
+    op = prim.GetMetadata("references")
+    if not op:
+        return []
+    if hasattr(op, "GetAddedOrExplicitItems"):
+        return [str(r.assetPath) for r in op.GetAddedOrExplicitItems()]
+    paths: list[str] = []
+    for attr in ("explicitItems", "prependedItems", "addedItems"):
+        items = getattr(op, attr, None) or []
+        paths.extend(str(getattr(r, "assetPath", r)) for r in items)
+    return paths
+
+
 def set_local_payload(prim, local_path: Path) -> None:
     from pxr import Sdf
 
@@ -270,46 +302,107 @@ def set_local_payload(prim, local_path: Path) -> None:
     payloads.AddPayload(Sdf.Payload(local_path.as_posix()))
 
 
+def replace_remote_references(prim, cache_dir: Path) -> tuple[int, int]:
+    """Download and rewrite remote ``http(s)://`` references on *prim* in place."""
+    from pxr import Sdf
+
+    op = prim.GetMetadata("references")
+    if not op:
+        return 0, 0
+    items = (
+        list(op.GetAddedOrExplicitItems())
+        if hasattr(op, "GetAddedOrExplicitItems")
+        else list(getattr(op, "explicitItems", None) or getattr(op, "prependedItems", None) or [])
+    )
+    if not items:
+        return 0, 0
+    if not any(str(r.assetPath).startswith(("http://", "https://")) for r in items):
+        return 0, 0
+
+    new_items: list = []
+    rewritten = 0
+    failed = 0
+    for ref in items:
+        ap = str(ref.assetPath)
+        if ap.startswith(("http://", "https://")):
+            url = to_public_cdn(ap)
+            local = download_isaac_asset_tree(url, cache_dir)
+            if local is None:
+                failed += 1
+                new_items.append(ref)
+                print(f"asset: failed to materialize ref {url} for {prim.GetPath()}")
+                continue
+            new_items.append(
+                Sdf.Reference(
+                    assetPath=local.as_posix(),
+                    primPath=ref.primPath,
+                    layerOffset=ref.layerOffset,
+                    customData=ref.customData,
+                )
+            )
+            rewritten += 1
+            print(f"asset: ref_rewritten {local.name} -> {prim.GetPath()}")
+        else:
+            new_items.append(ref)
+
+    if rewritten:
+        refs_api = prim.GetReferences()
+        refs_api.ClearReferences()
+        for item in new_items:
+            refs_api.AddReference(item)
+    return rewritten, failed
+
+
 def mount_fasim_cloud_assets(stage) -> dict[str, int]:
-    """Offline FaSim ``mount_asset_root``: CDN fetch + local payload rewrite."""
+    """Offline FaSim ``mount_asset_root``: CDN fetch + local payload/ref rewrite."""
     from pxr import Usd
 
     cache_dir = isaac_asset_cache_dir()
     stats = {"mounted": 0, "https_rewritten": 0, "failed": 0}
     print(f"asset: cache dir {cache_dir}")
 
-    for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
-        if prim.IsPseudoRoot() or not prim.IsValid():
-            continue
+    for _ in range(4):
+        round_changes = 0
+        for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
+            if prim.IsPseudoRoot() or not prim.IsValid():
+                continue
 
-        rel = prim.GetCustomDataByKey(_REL_PATH_KEY)
-        fallbacks_raw = prim.GetCustomDataByKey(_FALLBACKS_KEY) or []
-        if isinstance(fallbacks_raw, str):
-            fallbacks = [fallbacks_raw]
-        else:
-            fallbacks = [str(v) for v in fallbacks_raw]
+            rel = prim.GetCustomDataByKey(_REL_PATH_KEY)
+            fallbacks_raw = prim.GetCustomDataByKey(_FALLBACKS_KEY) or []
+            if isinstance(fallbacks_raw, str):
+                fallbacks = [fallbacks_raw]
+            else:
+                fallbacks = [str(v) for v in fallbacks_raw]
 
-        target_url: str | None = None
-        if rel:
-            target_url = resolve_fasim_rel_url(str(rel).strip(), fallbacks)
-        else:
-            for path in payload_asset_paths(prim):
-                if path.startswith(("http://", "https://")):
-                    target_url = to_public_cdn(path)
-                    break
+            target_url: str | None = None
+            if rel:
+                existing_payloads = payload_asset_paths(prim)
+                if not any(p and Path(p).is_absolute() and Path(p).exists() for p in existing_payloads):
+                    target_url = resolve_fasim_rel_url(str(rel).strip(), fallbacks, cache_dir=cache_dir)
+            else:
+                for path in payload_asset_paths(prim):
+                    if path.startswith(("http://", "https://")):
+                        target_url = to_public_cdn(path)
+                        break
 
-        if not target_url:
-            continue
+            if target_url:
+                local = download_isaac_asset_tree(target_url, cache_dir)
+                if local is None:
+                    stats["failed"] += 1
+                    print(f"asset: failed to materialize {target_url} for {prim.GetPath()}")
+                else:
+                    set_local_payload(prim, local)
+                    kind = "mounted" if rel else "https_rewritten"
+                    stats[kind] += 1
+                    round_changes += 1
+                    print(f"asset: {kind} {local.name} -> {prim.GetPath()}")
 
-        local = download_isaac_asset_tree(target_url, cache_dir)
-        if local is None:
-            stats["failed"] += 1
-            print(f"asset: failed to materialize {target_url} for {prim.GetPath()}")
-            continue
+            ref_rewritten, ref_failed = replace_remote_references(prim, cache_dir)
+            stats["https_rewritten"] += ref_rewritten
+            stats["failed"] += ref_failed
+            round_changes += ref_rewritten
 
-        set_local_payload(prim, local)
-        kind = "mounted" if rel else "https_rewritten"
-        stats[kind] += 1
-        print(f"asset: {kind} {local.name} -> {prim.GetPath()}")
+        if round_changes == 0:
+            break
 
     return stats

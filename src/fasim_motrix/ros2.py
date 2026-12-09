@@ -164,6 +164,8 @@ def infer_ee_type_from_model(model) -> str:
     if inferred:
         return inferred
     names = " ".join(list(model.joint_names) + list(model.actuator_names)).lower()
+    if "rg75" in names:
+        return "rg75"
     if "ag2f120" in names:
         return "AG2F120S"
     if "ag2f90" in names or "gripper_joint" in names:
@@ -606,11 +608,28 @@ def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
             continue
         joint = model.get_joint(jname)
         actuator = model.get_actuator(aname) if aname else None
+        raw_pos_idx = getattr(joint, "dof_pos_index", None)
+        raw_vel_idx = getattr(joint, "dof_vel_index", None)
+        dof_pos_index = (
+            int(raw_pos_idx)
+            if getattr(joint, "num_dof_pos", None) == 1 and isinstance(raw_pos_idx, (int, np.integer))
+            else None
+        )
+        dof_vel_index = (
+            int(raw_vel_idx)
+            if getattr(joint, "num_dof_vel", None) == 1 and isinstance(raw_vel_idx, (int, np.integer))
+            else None
+        )
+        raw_act_idx = getattr(actuator, "index", None) if actuator is not None else None
+        actuator_index = int(raw_act_idx) if isinstance(raw_act_idx, (int, np.integer)) else None
         mapping[ros_name] = {
             "joint": joint,
             "joint_name": jname,
             "actuator": actuator,
             "actuator_name": aname,
+            "dof_pos_index": dof_pos_index,
+            "dof_vel_index": dof_vel_index,
+            "actuator_index": actuator_index,
         }
         log.debug(
             "ros2",
@@ -623,18 +642,42 @@ def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
 
 
 def sync_state_to_buffers(mapping: dict, buffers: dict, data) -> None:
+    dof_pos = None
+    dof_vel = None
+    if hasattr(data, "dof_pos") and hasattr(data, "dof_vel"):
+        dof_pos = np.asarray(data.dof_pos, dtype=np.float64).reshape(-1)
+        dof_vel = np.asarray(data.dof_vel, dtype=np.float64).reshape(-1)
+
     for ros_name, entry in mapping.items():
         buf = buffers.get(ros_name)
         if buf is None:
             continue
-        pos = np.asarray(entry["joint"].get_dof_pos(data), dtype=np.float64).reshape(-1)
-        vel = np.asarray(entry["joint"].get_dof_vel(data), dtype=np.float64).reshape(-1)
-        buf["pos_state"][0] = float(pos[0]) if pos.size else 0.0
-        buf["vel_state"][0] = float(vel[0]) if vel.size else 0.0
+        pos_idx = entry.get("dof_pos_index")
+        vel_idx = entry.get("dof_vel_index")
+        if (
+            dof_pos is not None
+            and dof_vel is not None
+            and isinstance(pos_idx, int)
+            and isinstance(vel_idx, int)
+            and 0 <= pos_idx < dof_pos.size
+            and 0 <= vel_idx < dof_vel.size
+        ):
+            buf["pos_state"][0] = float(dof_pos[pos_idx])
+            buf["vel_state"][0] = float(dof_vel[vel_idx])
+        else:
+            pos = np.asarray(entry["joint"].get_dof_pos(data), dtype=np.float64).reshape(-1)
+            vel = np.asarray(entry["joint"].get_dof_vel(data), dtype=np.float64).reshape(-1)
+            buf["pos_state"][0] = float(pos[0]) if pos.size else 0.0
+            buf["vel_state"][0] = float(vel[0]) if vel.size else 0.0
         buf["eff_state"][0] = 0.0
 
 
 def apply_commands_from_buffers(mapping: dict, buffers: dict, data) -> None:
+    ctrls = None
+    if hasattr(data, "actuator_ctrls"):
+        ctrls = np.array(data.actuator_ctrls, copy=True)
+    wrote_batch = False
+
     for ros_name, entry in mapping.items():
         actuator = entry.get("actuator")
         buf = buffers.get(ros_name)
@@ -644,7 +687,15 @@ def apply_commands_from_buffers(mapping: dict, buffers: dict, data) -> None:
         if not np.isfinite(cmd):
             cmd = float(buf["pos_state"][0])
             buf["pos_cmd"][0] = cmd
-        actuator.set_ctrl(data, cmd)
+        act_idx = entry.get("actuator_index")
+        if ctrls is not None and isinstance(act_idx, int) and 0 <= act_idx < ctrls.size:
+            ctrls[act_idx] = cmd
+            wrote_batch = True
+        else:
+            actuator.set_ctrl(data, cmd)
+
+    if wrote_batch and ctrls is not None:
+        data.actuator_ctrls = ctrls
 
 
 def init_command_buffers_from_state(buffers: dict) -> None:
@@ -654,10 +705,18 @@ def init_command_buffers_from_state(buffers: dict) -> None:
         buf["eff_cmd"][0] = 0.0
 
 
-def _resolve_emit_type(args: Any, model, ros2_profile: Ros2Profile | None) -> str:
+def _resolve_emit_type(
+    args: Any,
+    model,
+    ros2_profile: Ros2Profile | None,
+    *,
+    usd_ee_type: str = "",
+) -> str:
     cli_type = getattr(args, "ros2_type", "") or ""
     if cli_type:
         return cli_type
+    if usd_ee_type:
+        return usd_ee_type
     if ros2_profile and ros2_profile.type_from == "ee":
         ee = getattr(args, "ee", None)
         if ee and ee != "none":
@@ -676,16 +735,24 @@ def _resolve_emit_type(args: Any, model, ros2_profile: Ros2Profile | None) -> st
 
 
 def _resolve_enable_gripper(
-    args: Any, ee_type: str, ros2_profile: Ros2Profile | None
+    args: Any,
+    ee_type: str,
+    ros2_profile: Ros2Profile | None,
+    *,
+    usd_enable_gripper: bool | None = None,
 ) -> bool:
     if ros2_profile is None:
+        if usd_enable_gripper is not None:
+            return bool(usd_enable_gripper)
         return bool(ee_type) or getattr(args, "grip", None) is not None
     flag = ros2_profile.enable_gripper
     if flag is True:
         return True
     if flag is False:
         return False
-    # auto
+    # auto: honor USD ROS2ControlLaunch inputs:enableGripper if authored, else infer
+    if usd_enable_gripper is not None and (bool(ee_type) or not usd_enable_gripper):
+        return bool(usd_enable_gripper)
     return bool(ee_type) or getattr(args, "grip", None) is not None
 
 
@@ -840,11 +907,16 @@ def setup_ros2_control(
     from motrix_ros2_control import MotrixControlManager, bind_motrix_joints
     from motrix_ros2_control.host_nodes import Ros2HostCompanions
 
+    from fasim_motrix.usd_launch import read_usd_ros2_control_config
+
+    usd_cfg = read_usd_ros2_control_config(usd_path, robot_prim_name=robot_prim_name)
     setup_bash = resolve_ros2_setup(getattr(args, "ros2_setup", "") or "")
 
     stem = (
-        getattr(args, "ros2_robot", "") or ""
-    ).strip() or (ros2_profile.robot if ros2_profile else "")
+        (getattr(args, "ros2_robot", "") or "").strip()
+        or usd_cfg.robot
+        or (ros2_profile.robot if ros2_profile else "")
+    )
     if not stem:
         if ros2_profile is not None:
             raise SystemExit(
@@ -853,14 +925,22 @@ def setup_ros2_control(
             )
         stem = "cr5"
     mode = (
-        getattr(args, "ros2_mode", "") or ""
-    ).strip() or (ros2_profile.mode if ros2_profile else "demo")
-    namespace = getattr(args, "ros2_namespace", "") or (
-        ros2_profile.namespace if ros2_profile else ""
+        (getattr(args, "ros2_mode", "") or "").strip()
+        or usd_cfg.mode
+        or (ros2_profile.mode if ros2_profile else "demo")
+    )
+    namespace = (
+        (getattr(args, "ros2_namespace", "") or "").strip()
+        or usd_cfg.namespace
+        or (ros2_profile.namespace if ros2_profile else "")
     )
 
-    ee_type = _resolve_emit_type(args, model, ros2_profile)
-    enable_gripper = _resolve_enable_gripper(args, ee_type, ros2_profile)
+    ee_type = _resolve_emit_type(
+        args, model, ros2_profile, usd_ee_type=usd_cfg.ee_type
+    )
+    enable_gripper = _resolve_enable_gripper(
+        args, ee_type, ros2_profile, usd_enable_gripper=usd_cfg.enable_gripper
+    )
     if not ee_type and enable_gripper and ros2_profile and ros2_profile.type:
         ee_type = ros2_profile.type
     if not ee_type and enable_gripper and (not ros2_profile or ros2_profile.type_from == "ee"):
@@ -871,7 +951,7 @@ def setup_ros2_control(
     usd_info = (
         ""
         if cli_info
-        else read_usd_ros2_info_file(usd_path, robot_prim_name=robot_prim_name)
+        else (usd_cfg.info_file or read_usd_ros2_info_file(usd_path, robot_prim_name=robot_prim_name))
     )
     prof_info = str(ros2_profile.info_file or "").strip() if ros2_profile else ""
     if cli_info:
@@ -956,7 +1036,12 @@ def setup_ros2_control(
             use_sim_time=True,
         )
         atm_params = payload.get("arms_target_manager_params") or None
-        enable_atm = (not getattr(args, "ros2_no_atm", False)) and bool(atm_params)
+        usd_allow_atm = True if usd_cfg.enable_atm is None else bool(usd_cfg.enable_atm)
+        enable_atm = (
+            (not getattr(args, "ros2_no_atm", False))
+            and usd_allow_atm
+            and bool(atm_params)
+        )
         if not getattr(args, "ros2_no_atm", False) and not atm_params:
             log.detail("ros2", "ATM params missing from emit; skipping arms_target_manager")
         buf = io.StringIO()

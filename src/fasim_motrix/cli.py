@@ -8,8 +8,9 @@ from pathlib import Path
 
 from fasim_motrix.paths import default_fasim_root, discover_envs
 from fasim_motrix.profile import RobotProfile
-from fasim_motrix.registry import list_robots, load_profile
+from fasim_motrix.registry import list_robots, load_all_profiles, load_profile
 from fasim_motrix.session import run_session
+from fasim_motrix.usd_launch import infer_robot_profile_key_from_usd
 
 
 def _add_variant_args(parser: argparse.ArgumentParser, profile: RobotProfile) -> None:
@@ -58,8 +59,8 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
     parser.add_argument(
         "--env",
         choices=sorted(envs) if envs else None,
-        default=default_env,
-        help="Env scene under the profile env_dir",
+        default=None,
+        help=f"Env scene under the profile env_dir (default: {default_env or 'none'})",
     )
     parser.add_argument(
         "--robot-only",
@@ -106,6 +107,48 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
         action="store_true",
         help="Disable chassis bridge even if the profile enables it",
     )
+    nav2_group = parser.add_mutually_exclusive_group()
+    nav2_group.add_argument(
+        "--nav2",
+        dest="nav2",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Force-enable host Nav2 launch (default: auto from USD NavigationLaunch)",
+    )
+    nav2_group.add_argument(
+        "--no-nav2",
+        dest="nav2",
+        action="store_const",
+        const=False,
+        help="Disable host Nav2 launch even when USD NavigationLaunch is enabled",
+    )
+    parser.add_argument(
+        "--nav2-map",
+        default="",
+        help="Override Nav2 map YAML path",
+    )
+    parser.add_argument(
+        "--nav2-profile",
+        default="",
+        choices=("", "default", "map_only"),
+        help="Override Nav2 profile (default: USD NavigationLaunch inputs:nav2Profile)",
+    )
+    parser.add_argument(
+        "--nav2-rviz",
+        action="store_true",
+        help="Launch nav2_rviz2 alongside Nav2",
+    )
+    parser.add_argument(
+        "--scene-socket",
+        default="",
+        help="Unix socket path for SceneBridge RPC (default: auto when --ros2-control)",
+    )
+    parser.add_argument(
+        "--no-scene-socket",
+        action="store_true",
+        help="Disable SceneBridge Unix socket server",
+    )
     parser.add_argument("--headless", action="store_true")
     parser.add_argument(
         "--pip-cam",
@@ -129,11 +172,12 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pip-layout",
-        choices=("vertical", "horizontal"),
+        choices=("vertical", "horizontal", "off"),
         default="vertical",
         help=(
-            "PiP stack orientation: vertical (top→bottom, lower-right) or "
-            "horizontal (left→right along bottom). Also switchable in Cameras."
+            "PiP stack orientation: vertical (top→bottom, lower-right), "
+            "horizontal (left→right along bottom), or off (all hidden). "
+            "Also switchable in Cameras."
         ),
     )
     parser.add_argument(
@@ -147,6 +191,24 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
         help=(
             "With --ros2-control, skip the in-viewer Control tab "
             "(FSM / mode). Prefer a separate ros2-viser if you need full teleop."
+        ),
+    )
+    parser.add_argument(
+        "--render-quality",
+        choices=("quality", "performance"),
+        default="",
+        help=(
+            "RenderApp preset: quality (default, shadows/SSAO/SSGI) or "
+            "performance (max FPS). Also configurable via FASIM_MOTRIX_RENDER_QUALITY."
+        ),
+    )
+    parser.add_argument(
+        "--render-fps",
+        type=float,
+        default=0.0,
+        help=(
+            "Target RenderApp display FPS (default: 60). Lowering (e.g. 30) saves "
+            "GPU time while physics stays at authored Hz. Also via FASIM_MOTRIX_RENDER_FPS."
         ),
     )
     parser.add_argument("--seconds", type=float, default=0.0)
@@ -171,10 +233,28 @@ def cmd_list() -> None:
 
 def cmd_run(argv: list[str]) -> None:
     pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--robot", required=True, help="Registered robot key")
-    pre_args, rest = pre.parse_known_args(argv)
-    profile = load_profile(pre_args.robot)
+    pre.add_argument("--robot", default="", help="Registered robot key")
+    pre.add_argument("--usd", type=Path, default=None)
+    pre_args, _ = pre.parse_known_args(argv)
+    robot_key = str(pre_args.robot or "").strip()
+    if not robot_key:
+        if pre_args.usd is not None:
+            usd_path = Path(pre_args.usd).expanduser().resolve()
+            inferred = infer_robot_profile_key_from_usd(usd_path, load_all_profiles())
+            if inferred:
+                robot_key = inferred
+                print(f"[fasim] inferred --robot {robot_key} from {usd_path.name}", flush=True)
+        if not robot_key:
+            raise SystemExit(
+                "run requires --robot <key> (or --usd <scene.usda> from which robot can be inferred)"
+            )
+    profile = load_profile(robot_key)
     parser = _build_run_parser(profile)
+    # Remove --robot from argv if present so _build_run_parser (which didn't declare it) succeeds,
+    # while keeping --usd and all other flags intact.
+    rest_parser = argparse.ArgumentParser(add_help=False)
+    rest_parser.add_argument("--robot", default="")
+    _, rest = rest_parser.parse_known_args(argv)
     args = parser.parse_args(rest)
     run_session(profile, args)
 
