@@ -57,12 +57,14 @@ chassis:
   swerve_steer_rate: 0.0
   swerve_wheel_accel: 0.0
   swerve_steer_blend: false
+  swerve_auto_center: false
+  swerve_flip_hysteresis: 0.15
   swerve_max_steer_deg: 150.0
   wheel_radius: 0.07
   wheel_velocity_gain: 5000.0
-  max_linear_speed: 0.5
-  max_angular_speed: 0.5
+  max_linear_speed: 0.9
+  max_angular_speed: 1.4
   max_wheel_speed: 25.0
-  linear_accel: 1.2
-  angular_accel: 2.0
-  cmd_tau: 0.12
+  linear_accel: 2.0
+  angular_accel: 3.0
+  cmd_tau: 0.04

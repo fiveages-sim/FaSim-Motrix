@@ -223,7 +223,57 @@ def test_scene_bridge_unix_socket_rpc_and_actions(tmp_path: Path) -> None:
         assert reset_res["ok"] is True
         assert reset_calls[0] == 1
         assert reset_res["sim_time"] >= 1.25
+
+        # Probe RPCs: contact & velocity queries on active SceneBridgeServer
+        _step()
+        c_res = _unix_rpc(
+            sock_path,
+            {"op": "query_contacts", "prim": "/PlasticCrate", "other_substrings": ["gripper"]},
+        )
+        assert c_res["ok"] is True
+        assert c_res["available"] is True
+        assert c_res["target_link"] == "/PlasticCrate"
+        assert c_res["in_contact"] is False
+        assert isinstance(c_res["contacting_links"], list)
+        assert isinstance(c_res["target_net_contact_force_n"], list)
+        assert len(c_res["target_net_contact_force_n"]) == 3
+
+        v_res = _unix_rpc(
+            sock_path,
+            {"op": "get_velocities", "prims": ["/PlasticCrate"]},
+        )
+        assert v_res["ok"] is True
+        assert "/PlasticCrate" in v_res["velocities"]
+        assert len(v_res["velocities"]["/PlasticCrate"]["linear_velocity"]) == 3
     finally:
         stop_ev.set()
         pump_thread.join(timeout=1.0)
         server.close()
+
+
+@pytest.mark.skipif(not _CRATE_USD.is_file(), reason="crate_gray.usda not present")
+def test_motrix_scene_query_velocities_and_contacts() -> None:
+    model = mx.msd.from_file(str(_CRATE_USD)).build()
+    model.reports.contact_forces = True
+    model.reports.contacting_geoms = True
+    data = mx.SceneData(model)
+    model.step(data)
+    query = MotrixSceneQuery(model, _CRATE_USD)
+
+    fb = model.get_link("/PlasticCrate").body.floatingbase
+    fb.set_global_linear_velocity(data, np.array([0.2, -0.1, 0.0], dtype=np.float32))
+    model.forward_kinematic(data)
+
+    vels = query.get_body_velocities(data, prims=["/PlasticCrate/handle_01"])
+    assert "/PlasticCrate" in vels
+    entry = vels["/PlasticCrate"]
+    assert entry["linear_velocity"][0] == pytest.approx(0.2, abs=1e-4)
+    assert entry["linear_velocity"][1] == pytest.approx(-0.1, abs=1e-4)
+    assert entry["linear_speed"] == pytest.approx(math.hypot(0.2, -0.1), abs=1e-4)
+    assert len(entry["net_contact_force_n"]) == 3
+
+    contacts = query.query_contacts(data, target_prim="/PlasticCrate")
+    assert contacts["available"] is True
+    assert contacts["target_link"] == "/PlasticCrate"
+    assert contacts["contacting_links"] == []
+    assert len(contacts["target_net_contact_force_n"]) == 3

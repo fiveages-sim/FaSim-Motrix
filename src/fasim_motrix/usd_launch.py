@@ -464,7 +464,11 @@ def infer_robot_profile_key_from_usd(
             sel = _safe_variant_selections(spec).get("Robot")
             if sel and str(sel).strip().lower() != "none":
                 val = str(sel).strip()
-                robot_variants.append("fiveages_w2" if val == "robot" else val)
+                if val == "robot":
+                    if spec.name == "FiveAges_W2":
+                        robot_variants.append("fiveages_w2")
+                else:
+                    robot_variants.append(val)
 
     for cand in robot_variants:
         if cand in profiles:

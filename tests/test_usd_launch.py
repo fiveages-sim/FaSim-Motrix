@@ -190,3 +190,45 @@ def Xform "World" {
     assert scene_needs_infinite_ground(usd) is True
 
 
+def test_infer_agibot_g2_profile_not_hijacked_by_robot_variant(tmp_path: Path) -> None:
+    g2_layer = tmp_path / "G2.usda"
+    g2_layer.write_text(
+        """#usda 1.0
+(
+    defaultPrim = "G2"
+)
+def Xform "G2" (
+    variants = {
+        string Robot = "robot"
+    }
+    prepend variantSets = "Robot"
+)
+{
+    variantSet "Robot" = {
+        "robot" {}
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    scene_usd = tmp_path / "scene_g2.usda"
+    scene_usd.write_text(
+        """#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    def "G2" (
+        prepend payload = @./G2.usda@
+        variants = {
+            string Robot = "robot"
+        }
+    ) {}
+}
+""",
+        encoding="utf-8",
+    )
+    profiles = load_all_profiles()
+    assert infer_robot_profile_key_from_usd(scene_usd, profiles) == "agibot_g2"
+
+

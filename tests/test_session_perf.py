@@ -199,3 +199,223 @@ def test_chassis_state_publish_decimation() -> None:
     bridge.apply_and_publish(0.005)
     assert published_t == pytest.approx([0.005, 0.025, 0.005])
     assert ChassisConfig().state_publish_hz == pytest.approx(100.0)
+
+
+def test_ros2_sync_batched_effort_feedback_and_sanitization() -> None:
+    sensor_calls: list[list[str]] = []
+
+    class FakeModel:
+        joint_names = ["j0", "j1", "j_passive"]
+        actuator_names = ["act_j0", "act_j1"]
+        sensors = [
+            SimpleNamespace(name="__fasim_actfrc__act_j0"),
+            SimpleNamespace(name="__fasim_actfrc__act_j1"),
+        ]
+
+        def __init__(self) -> None:
+            self._joints = {
+                "j0": SimpleNamespace(num_dof_pos=1, num_dof_vel=1, dof_pos_index=0, dof_vel_index=0),
+                "j1": SimpleNamespace(num_dof_pos=1, num_dof_vel=1, dof_pos_index=1, dof_vel_index=1),
+                "j_passive": SimpleNamespace(num_dof_pos=1, num_dof_vel=1, dof_pos_index=2, dof_vel_index=2),
+            }
+            self._acts = {
+                "act_j0": SimpleNamespace(index=0),
+                "act_j1": SimpleNamespace(index=1),
+            }
+
+        def get_joint(self, name: str):
+            return self._joints[name]
+
+        def get_actuator(self, name: str):
+            return self._acts[name]
+
+        def get_sensor_values(self, names: list[str], _data) -> np.ndarray:
+            sensor_calls.append(list(names))
+            return np.array([-42.5, float("nan")], dtype=np.float32)
+
+    data = SimpleNamespace(
+        dof_pos=np.array([0.1, 0.2, 0.3], dtype=np.float32),
+        dof_vel=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    model = FakeModel()
+    mapping = build_ros2_joint_maps(model, ["j0", "j1", "j_passive"])
+    assert mapping["j0"]["effort_sensor_name"] == "__fasim_actfrc__act_j0"
+    assert mapping["j1"]["effort_sensor_name"] == "__fasim_actfrc__act_j1"
+    assert mapping["j_passive"]["effort_sensor_name"] is None
+
+    buffers = {
+        "j0": {"pos_state": [0.0], "vel_state": [0.0], "eff_state": [99.0]},
+        "j1": {"pos_state": [0.0], "vel_state": [0.0], "eff_state": [99.0]},
+        "j_passive": {"pos_state": [0.0], "vel_state": [0.0], "eff_state": [99.0]},
+    }
+    sync_state_to_buffers(mapping, buffers, data, model=model)
+    assert len(sensor_calls) == 1
+    assert sensor_calls[0] == ["__fasim_actfrc__act_j0", "__fasim_actfrc__act_j1"]
+    assert buffers["j0"]["eff_state"][0] == pytest.approx(-42.5)
+    assert buffers["j1"]["eff_state"][0] == pytest.approx(0.0)
+    assert buffers["j_passive"]["eff_state"][0] == pytest.approx(0.0)
+
+
+def test_real_motrix_actuator_force_sensor_feedback(tmp_path) -> None:
+    import motrixsim as mtx
+    from motrixsim import msd
+    from fasim_motrix.sensors import ACTUATOR_FORCE_SENSOR_PREFIX, attach_actuator_force_sensors
+
+    mjcf_path = tmp_path / "slide_wall.xml"
+    mjcf_path.write_text(
+        """
+<mujoco>
+  <worldbody>
+    <geom name="wall" type="box" pos="0.03 0 1" size="0.005 0.1 0.1"/>
+    <body name="finger_body" pos="0 0 1">
+      <joint name="gripper_joint" type="slide" axis="1 0 0" range="0 0.04"/>
+      <geom name="finger" type="box" size="0.01 0.02 0.02" mass="0.1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="gripper_joint_actuator" joint="gripper_joint" kp="5000" kv="100" forcerange="-100 100"/>
+  </actuator>
+</mujoco>
+""".strip(),
+        encoding="utf-8",
+    )
+
+    world = msd.from_file(str(mjcf_path))
+    assert attach_actuator_force_sensors(world) == 1
+    assert attach_actuator_force_sensors(world) == 0  # idempotent
+
+    model = world.build()
+    data = mtx.SceneData(model)
+    data.reset(model)
+    model.forward_kinematic(data)
+
+    mapping = build_ros2_joint_maps(model, ["gripper_joint"])
+    assert mapping["gripper_joint"]["effort_sensor_name"] == f"{ACTUATOR_FORCE_SENSOR_PREFIX}gripper_joint_actuator"
+    buffers = {
+        "gripper_joint": {"pos_state": [0.0], "vel_state": [0.0], "eff_state": [0.0]},
+    }
+
+    sync_state_to_buffers(mapping, buffers, data, model=model)
+    assert np.isfinite(buffers["gripper_joint"]["eff_state"][0])
+    assert buffers["gripper_joint"]["eff_state"][0] == pytest.approx(0.0, abs=1e-6)
+
+    # Push finger into wall at x=0.03 (contact at joint pos ~ 0.015) -> positive effort > 10 N
+    data.actuator_ctrls = [0.035]
+    for _ in range(30):
+        model.step(data)
+    sync_state_to_buffers(mapping, buffers, data, model=model)
+    assert buffers["gripper_joint"]["eff_state"][0] > 10.0
+
+    # Command back toward 0.0 -> negative effort (matching retract direction)
+    data.actuator_ctrls = [0.0]
+    model.step(data)
+    sync_state_to_buffers(mapping, buffers, data, model=model)
+    assert buffers["gripper_joint"]["eff_state"][0] < -5.0
+
+
+def test_apply_sim_gripper_soft_stop_defaults(tmp_path, monkeypatch) -> None:
+    import yaml
+    from fasim_motrix.ros2 import _apply_sim_gripper_soft_stop_defaults
+
+    urdf_xml = """
+    <robot name="w2">
+      <ros2_control name="sys" type="system">
+        <joint name="left_gripper_joint">
+          <command_interface name="position"/>
+          <state_interface name="position"/>
+          <state_interface name="effort"/>
+        </joint>
+        <joint name="right_gripper_joint">
+          <command_interface name="position"/>
+          <state_interface name="position"/>
+          <state_interface name="effort"/>
+        </joint>
+        <joint name="no_effort_gripper_joint">
+          <command_interface name="position"/>
+          <state_interface name="position"/>
+        </joint>
+      </ros2_control>
+    </robot>
+    """.strip()
+
+    def _base_yaml(namespaced: bool = False) -> dict:
+        cm_key = "/bot/controller_manager" if namespaced else "controller_manager"
+        lg_key = "/bot/left_gripper_controller" if namespaced else "left_gripper_controller"
+        rg_key = "/bot/right_gripper_controller" if namespaced else "right_gripper_controller"
+        ne_key = "/bot/no_effort_gripper_controller" if namespaced else "no_effort_gripper_controller"
+        return {
+            cm_key: {
+                "ros__parameters": {
+                    "left_gripper_controller": {
+                        "type": "adaptive_gripper_controller/AdaptiveGripperController"
+                    },
+                    "right_gripper_controller": {
+                        "type": "adaptive_gripper_controller/AdaptiveGripperController"
+                    },
+                    "no_effort_gripper_controller": {
+                        "type": "adaptive_gripper_controller/AdaptiveGripperController"
+                    },
+                }
+            },
+            lg_key: {
+                "ros__parameters": {
+                    "joint": "left_gripper_joint",
+                    "use_effort_interface": False,
+                }
+            },
+            rg_key: {
+                "ros__parameters": {
+                    "joint": "right_gripper_joint",
+                    "force_threshold": 5.0,
+                    "force_feedback_ratio": 0.25,
+                }
+            },
+            ne_key: {
+                "ros__parameters": {
+                    "joint": "no_effort_gripper_joint",
+                    "use_effort_interface": False,
+                }
+            },
+        }
+
+    # 1. Default injection on unconfigured effort-capable controller; preserves preconfigured & skips no-effort joint.
+    yaml_path = tmp_path / "controllers.yaml"
+    yaml_path.write_text(yaml.safe_dump(_base_yaml(namespaced=False), sort_keys=False), encoding="utf-8")
+    monkeypatch.delenv("FASIM_GRIPPER_SOFT_STOP", raising=False)
+    monkeypatch.delenv("FASIM_GRIPPER_FORCE_THRESHOLD", raising=False)
+    monkeypatch.delenv("FASIM_GRIPPER_FORCE_FEEDBACK_RATIO", raising=False)
+    changed = _apply_sim_gripper_soft_stop_defaults(yaml_path, urdf_xml)
+    assert changed == ["left_gripper_controller"]
+    out = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    assert out["left_gripper_controller"]["ros__parameters"] == {
+        "joint": "left_gripper_joint",
+        "use_effort_interface": True,
+        "force_threshold": 20.0,
+        "force_feedback_ratio": 0.1,
+        "require_closing_effort_sign": True,
+    }
+    assert out["right_gripper_controller"]["ros__parameters"] == {
+        "joint": "right_gripper_joint",
+        "force_threshold": 5.0,
+        "force_feedback_ratio": 0.25,
+    }
+    assert out["no_effort_gripper_controller"]["ros__parameters"]["use_effort_interface"] is False
+
+    # 2. Namespaced YAML + custom env threshold/ratio
+    ns_yaml = tmp_path / "ns_controllers.yaml"
+    ns_yaml.write_text(yaml.safe_dump(_base_yaml(namespaced=True), sort_keys=False), encoding="utf-8")
+    monkeypatch.setenv("FASIM_GRIPPER_FORCE_THRESHOLD", "32.5")
+    monkeypatch.setenv("FASIM_GRIPPER_FORCE_FEEDBACK_RATIO", "0.2")
+    changed_ns = _apply_sim_gripper_soft_stop_defaults(ns_yaml, urdf_xml)
+    assert changed_ns == ["left_gripper_controller"]
+    out_ns = yaml.safe_load(ns_yaml.read_text(encoding="utf-8"))
+    assert out_ns["/bot/left_gripper_controller"]["ros__parameters"]["force_threshold"] == pytest.approx(32.5)
+    assert out_ns["/bot/left_gripper_controller"]["ros__parameters"]["force_feedback_ratio"] == pytest.approx(0.2)
+
+    # 3. FASIM_GRIPPER_SOFT_STOP=0 disables injection
+    off_yaml = tmp_path / "off_controllers.yaml"
+    off_yaml.write_text(yaml.safe_dump(_base_yaml(namespaced=False), sort_keys=False), encoding="utf-8")
+    monkeypatch.setenv("FASIM_GRIPPER_SOFT_STOP", "0")
+    assert _apply_sim_gripper_soft_stop_defaults(off_yaml, urdf_xml) == []
+    out_off = yaml.safe_load(off_yaml.read_text(encoding="utf-8"))
+    assert out_off["left_gripper_controller"]["ros__parameters"]["use_effort_interface"] is False

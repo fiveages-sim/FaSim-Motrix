@@ -129,6 +129,7 @@ class ChassisConfig:
     swerve_steer_blend: bool = True
     swerve_auto_center: bool = True
     swerve_center_rate: float = 2.0  # rad/s when cmd_vel is zero
+    swerve_flip_hysteresis: float = 0.0  # rad margin before flipping wheel 180 deg
     wheel_axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
     up_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
     # Optional motor torque assist on top of set_dof_vel (usually leave 0).
@@ -229,6 +230,7 @@ def chassis_config_from_dict(raw: dict[str, Any] | None) -> ChassisConfig:
         swerve_steer_blend=bool(raw.get("swerve_steer_blend", True)),
         swerve_auto_center=bool(raw.get("swerve_auto_center", True)),
         swerve_center_rate=float(raw.get("swerve_center_rate", 2.0)),
+        swerve_flip_hysteresis=float(raw.get("swerve_flip_hysteresis", 0.0)),
         wheel_axis=_vec3("wheel_axis", (1.0, 0.0, 0.0)),
         up_axis=_vec3("up_axis", (0.0, 0.0, 1.0)),
         wheel_vel_kp=float(raw.get("wheel_vel_kp", 0.0)),
@@ -483,6 +485,27 @@ def footprint_pose_from_base(
     pos = np.asarray(base_xyz, dtype=np.float64) + _quat_rotate(base_quat_xyzw, offset)
     q = _quat_mul(base_quat_xyzw, _quat_from_rpy_deg(offset_rpy))
     return pos, q
+
+
+def world_twist_to_body_twist(
+    base_quat_xyzw: np.ndarray,
+    foot_quat_xyzw: np.ndarray,
+    offset_xyz: tuple[float, float, float],
+    lin_world: np.ndarray,
+    ang_world: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert world-frame base_link linear/angular velocity into child_frame_id (body) twist."""
+    lin_w = np.asarray(lin_world, dtype=np.float64).reshape(3)
+    ang_w = np.asarray(ang_world, dtype=np.float64).reshape(3)
+    off = np.asarray(offset_xyz, dtype=np.float64).reshape(3)
+    if np.any(off != 0.0):
+        offset_w = _quat_rotate(base_quat_xyzw, off)
+        lin_foot_w = lin_w + np.cross(ang_w, offset_w)
+    else:
+        lin_foot_w = lin_w
+    fq = np.asarray(foot_quat_xyzw, dtype=np.float64).reshape(4)
+    inv_foot_q = np.array([-fq[0], -fq[1], -fq[2], fq[3]], dtype=np.float64)
+    return _quat_rotate(inv_foot_q, lin_foot_w), _quat_rotate(inv_foot_q, ang_w)
 
 
 def build_mecanum_jacobian(
@@ -1043,7 +1066,8 @@ class ChassisBridge:
             ref = self._swerve_prev_pos[i] if self._swerve_has_prev else 0.0
             da = abs(self._wrap_pi(a - ref))
             db = abs(self._wrap_pi(b - ref))
-            if db <= da:
+            hyst = max(0.0, float(self.config.swerve_flip_hysteresis))
+            if db < da - hyst:
                 pos[i], vel[i] = b, -speed
             else:
                 pos[i], vel[i] = a, speed
@@ -1151,7 +1175,18 @@ class ChassisBridge:
         )
         lin = np.asarray(self.base_link.get_linear_velocity(self.data), dtype=np.float64)
         ang = np.asarray(self.base_link.get_angular_velocity(self.data), dtype=np.float64)
-        self._send_state(sim_t_f, np.concatenate([foot_xyz, foot_q]), np.concatenate([lin[:3], ang[:3]]))
+        lin_body, ang_body = world_twist_to_body_twist(
+            pose[3:7],
+            foot_q,
+            self.config.footprint_offset_xyz,
+            lin[:3],
+            ang[:3],
+        )
+        self._send_state(
+            sim_t_f,
+            np.concatenate([foot_xyz, foot_q]),
+            np.concatenate([lin_body, ang_body]),
+        )
 
     def _filter_and_slew_cmd(self, dt: float) -> None:
         tau = max(0.0, float(self.config.cmd_tau))

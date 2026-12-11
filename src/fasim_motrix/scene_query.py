@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,21 @@ class MotrixSceneQuery:
         self._links = {str(name): model.get_link(name) for name in model.link_names}
         self._rel_xform_cache: dict[tuple[str, str], tuple[Vec3, QuatXyzw]] = {}
         self._static_world_cache: dict[str, tuple[Vec3, QuatXyzw]] = {}
+        self._geom_to_link: dict[int, str] = {}
+        self._geom_names: dict[int, str] = {}
+        self._link_colliders: dict[str, list[Any]] = {}
+        for link_name, link in self._links.items():
+            geoms = list(getattr(link, "geoms", ()) or ())
+            colliders: list[Any] = []
+            for g in geoms:
+                gidx = int(getattr(g, "index", -1))
+                gname = str(getattr(g, "name", "") or f"{link_name}#geom{gidx}")
+                if gidx >= 0:
+                    self._geom_to_link[gidx] = link_name
+                    self._geom_names[gidx] = gname
+                if not bool(getattr(g, "visual_only", False)):
+                    colliders.append(g)
+            self._link_colliders[link_name] = colliders if colliders else geoms
 
     def _find_link_ancestor(self, prim_path: str) -> str | None:
         cur = normalize_prim_path(prim_path)
@@ -289,3 +305,168 @@ class MotrixSceneQuery:
                     if len(prims) >= limit:
                         break
         return {"links": links[:limit], "prims": prims}
+
+    def resolve_links_by_filter(
+        self,
+        *,
+        prims: Sequence[str] | None = None,
+        substrings: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Resolve unique Motrix link names matching explicit prim paths or name substrings."""
+        seen: set[str] = set()
+        resolved: list[str] = []
+
+        def _add(name: str) -> None:
+            if name not in seen:
+                seen.add(name)
+                resolved.append(name)
+
+        for raw in prims or ():
+            norm = normalize_prim_path(str(raw))
+            if not norm:
+                continue
+            anc = self._find_link_ancestor(norm)
+            if anc is not None:
+                _add(anc)
+
+        tokens = [str(tok).strip().lower() for tok in (substrings or ()) if str(tok or "").strip()]
+        if tokens:
+            for name in sorted(self._links):
+                lname = name.lower()
+                if any(tok in lname for tok in tokens):
+                    _add(name)
+
+        return resolved
+
+    def _try_link_net_contact_forces(
+        self,
+        data: Any,
+        link_names: Sequence[str],
+    ) -> dict[str, list[float]]:
+        """Read world-frame net contact forces for ``link_names`` if reports are active."""
+        if not link_names:
+            return {}
+        selected: list[tuple[str, int]] = []
+        for name in link_names:
+            link = self._links.get(name)
+            if link is None:
+                continue
+            idx = getattr(link, "index", None)
+            if idx is not None:
+                selected.append((name, int(idx)))
+        if not selected:
+            return {}
+        try:
+            raw = self.model.get_link_net_contact_forces(
+                data, [idx for _name, idx in selected]
+            )
+            arr = np.asarray(raw, dtype=np.float64).reshape(len(selected), 6)
+        except Exception:
+            return {}
+        out: dict[str, list[float]] = {}
+        for row_i, (name, _idx) in enumerate(selected):
+            out[name] = [float(arr[row_i, 0]), float(arr[row_i, 1]), float(arr[row_i, 2])]
+        return out
+
+    def get_body_velocities(
+        self,
+        data: Any,
+        *,
+        prims: Sequence[str] | None = None,
+        substrings: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return world linear/angular velocities and optional net contact forces for links."""
+        links = self.resolve_links_by_filter(prims=prims, substrings=substrings)
+        forces = self._try_link_net_contact_forces(data, links)
+        out: dict[str, dict[str, Any]] = {}
+        for name in links:
+            link = self._links[name]
+            lv = np.asarray(link.get_linear_velocity(data), dtype=np.float64).reshape(-1)
+            av = np.asarray(link.get_angular_velocity(data), dtype=np.float64).reshape(-1)
+            lv_list = [float(lv[0]), float(lv[1]), float(lv[2])] if lv.size >= 3 else [0.0, 0.0, 0.0]
+            av_list = [float(av[0]), float(av[1]), float(av[2])] if av.size >= 3 else [0.0, 0.0, 0.0]
+            f_vec = forces.get(name)
+            f_norm = float(math.sqrt(sum(c * c for c in f_vec))) if f_vec is not None else None
+            out[name] = {
+                "linear_velocity": lv_list,
+                "angular_velocity": av_list,
+                "linear_speed": float(math.sqrt(sum(c * c for c in lv_list))),
+                "net_contact_force_n": f_vec,
+                "net_contact_force_norm_n": f_norm,
+            }
+        return out
+
+    def query_contacts(
+        self,
+        data: Any,
+        *,
+        target_prim: str,
+        other_prims: Sequence[str] | None = None,
+        other_substrings: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Inspect live contacts involving ``target_prim`` and optional ``other_*`` filters."""
+        norm = normalize_prim_path(target_prim)
+        target_link = self._find_link_ancestor(norm) if norm else None
+        if target_link is None:
+            return {
+                "available": False,
+                "target_link": None,
+                "in_contact": False,
+                "contacting_links": [],
+                "contacting_geoms": [],
+                "matched_links": [],
+                "num_world_contacts": 0,
+                "target_net_contact_force_n": None,
+                "target_net_contact_force_norm_n": None,
+            }
+
+        available = True
+        num_world = 0
+        links_hit: set[str] = set()
+        geoms_hit: set[str] = set()
+        try:
+            cq = self.model.get_contact_query(data)
+            num_world = int(getattr(cq, "num_contacts", 0))
+            for geom in self._link_colliders.get(target_link, ()):
+                try:
+                    hits = cq.contacting_geoms(geom)
+                except Exception:
+                    available = False
+                    break
+                for gid in hits:
+                    igid = int(gid)
+                    other_link = self._geom_to_link.get(igid)
+                    if other_link == target_link:
+                        continue
+                    if other_link:
+                        links_hit.add(other_link)
+                    geoms_hit.add(self._geom_names.get(igid, f"geom#{igid}"))
+        except Exception:
+            available = False
+
+        contacting_links = sorted(links_hit)
+        contacting_geoms = sorted(geoms_hit)
+        has_filter = bool(other_prims) or bool(other_substrings)
+        if has_filter:
+            other_links = set(
+                self.resolve_links_by_filter(prims=other_prims, substrings=other_substrings)
+            )
+            matched_links = sorted(links_hit & other_links)
+            in_contact = bool(matched_links)
+        else:
+            matched_links = list(contacting_links)
+            in_contact = bool(contacting_links)
+
+        f_vec = self._try_link_net_contact_forces(data, [target_link]).get(target_link)
+        f_norm = float(math.sqrt(sum(c * c for c in f_vec))) if f_vec is not None else None
+        return {
+            "available": available,
+            "target_link": target_link,
+            "in_contact": in_contact,
+            "contacting_links": contacting_links,
+            "contacting_geoms": contacting_geoms,
+            "matched_links": matched_links,
+            "num_world_contacts": num_world,
+            "target_net_contact_force_n": f_vec,
+            "target_net_contact_force_norm_n": f_norm,
+        }

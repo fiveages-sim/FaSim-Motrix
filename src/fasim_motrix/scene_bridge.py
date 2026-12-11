@@ -66,6 +66,13 @@ class SceneBridgeServer:
     ) -> None:
         self.socket_path = Path(socket_path)
         self.model = model
+        reports = getattr(self.model, "reports", None)
+        if reports is not None:
+            try:
+                reports.contact_forces = True
+                reports.contacting_geoms = True
+            except Exception:
+                pass
         self.data = data
         self.query = query
         self.data_lock = data_lock
@@ -356,6 +363,28 @@ class SceneBridgeServer:
             limit = int(req.get("limit", 200))
             listing = self.query.list_prims(prefix, limit=limit)
             return {"ok": True, **listing}
+        if op == "query_contacts":
+            prim = str(req.get("prim") or "")
+            other_prims = req.get("other_prims")
+            other_substrings = req.get("other_substrings")
+            with self.data_lock:
+                res = self.query.query_contacts(
+                    self.data,
+                    target_prim=prim,
+                    other_prims=other_prims,
+                    other_substrings=other_substrings,
+                )
+            return {"ok": True, **res}
+        if op == "get_velocities":
+            prims = req.get("prims")
+            substrings = req.get("substrings")
+            with self.data_lock:
+                vels = self.query.get_body_velocities(
+                    self.data,
+                    prims=prims,
+                    substrings=substrings,
+                )
+            return {"ok": True, "velocities": vels}
         if op == "reset":
             timeout = float(req.get("timeout", 15.0))
             return self._enqueue_and_wait("reset", req, timeout=timeout)

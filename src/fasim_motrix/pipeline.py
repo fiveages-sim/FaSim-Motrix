@@ -62,11 +62,11 @@ from fasim_motrix.materials import (
 )
 from fasim_motrix.overlay import write_reference_overlay, write_variant_overlay
 from fasim_motrix.physics import apply_usd_physics_timestep
-from fasim_motrix.sensors import attach_usd_cameras
+from fasim_motrix.sensors import attach_actuator_force_sensors, attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 67
+_PREPARE_CACHE_VERSION = 68
 
 
 def _prepared_cache_root() -> Path | None:
@@ -462,6 +462,7 @@ def build_model(
     n_mimic = 0
     if do_mimic:
         n_mimic = apply_mimic_equalities(world, usd_path, spec=spec, stage=stage)
+    attach_actuator_force_sensors(world)
     if timings is not None:
         timings["scene"] = (
             timings.get("scene", 0.0) + time.perf_counter() - scene_t0

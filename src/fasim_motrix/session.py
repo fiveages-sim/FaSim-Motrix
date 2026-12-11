@@ -765,7 +765,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
         def _control_step(sim_t: float) -> None:
             # Publish /clock before chassis TF so use_sim_time consumers see a current stamp.
             if mcm is not None:
-                sync_state_to_buffers(mapping, buffers, data)
+                sync_state_to_buffers(mapping, buffers, data, model=model)
                 mcm.tick(sim_t)
                 apply_commands_from_buffers(mapping, buffers, data)
             if chassis is not None:
@@ -779,7 +779,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             _apply_initial_joint_state(model, data, profile, log_details=False)
             model.forward_kinematic(data)
             if mcm is not None and mapping is not None and buffers is not None:
-                sync_state_to_buffers(mapping, buffers, data)
+                sync_state_to_buffers(mapping, buffers, data, model=model)
                 init_command_buffers_from_state(buffers)
             if chassis is not None:
                 chassis.reset_state()

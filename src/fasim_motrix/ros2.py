@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from fasim_motrix import log
+from fasim_motrix.sensors import ACTUATOR_FORCE_SENSOR_PREFIX
 
 if TYPE_CHECKING:
     from fasim_motrix.profile import Ros2Profile
@@ -596,9 +597,21 @@ def _gripper_joint_candidates(
     return [single] if single else []
 
 
+def _model_sensor_names(model) -> set[str]:
+    """Return the set of sensor names declared on ``model`` (empty if unavailable)."""
+    raw_sensors = getattr(model, "sensors", None)
+    if raw_sensors is None:
+        return set()
+    try:
+        return {str(getattr(s, "name", s)) for s in raw_sensors}
+    except TypeError:
+        return set()
+
+
 def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
     joint_names = list(model.joint_names)
     actuator_names = list(model.actuator_names)
+    sensor_names = _model_sensor_names(model)
     mapping: dict[str, dict] = {}
     for ros_name in ros_joints:
         jname = match_motrix_name(joint_names, ros_name)
@@ -622,6 +635,8 @@ def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
         )
         raw_act_idx = getattr(actuator, "index", None) if actuator is not None else None
         actuator_index = int(raw_act_idx) if isinstance(raw_act_idx, (int, np.integer)) else None
+        cand_sensor = f"{ACTUATOR_FORCE_SENSOR_PREFIX}{aname}" if aname else None
+        effort_sensor_name = cand_sensor if (cand_sensor and cand_sensor in sensor_names) else None
         mapping[ros_name] = {
             "joint": joint,
             "joint_name": jname,
@@ -630,6 +645,7 @@ def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
             "dof_pos_index": dof_pos_index,
             "dof_vel_index": dof_vel_index,
             "actuator_index": actuator_index,
+            "effort_sensor_name": effort_sensor_name,
         }
         log.debug(
             "ros2",
@@ -641,12 +657,38 @@ def build_ros2_joint_maps(model, ros_joints: list[str]) -> dict[str, dict]:
     return mapping
 
 
-def sync_state_to_buffers(mapping: dict, buffers: dict, data) -> None:
+def sync_state_to_buffers(mapping: dict, buffers: dict, data, *, model=None) -> None:
     dof_pos = None
     dof_vel = None
     if hasattr(data, "dof_pos") and hasattr(data, "dof_vel"):
         dof_pos = np.asarray(data.dof_pos, dtype=np.float64).reshape(-1)
         dof_vel = np.asarray(data.dof_vel, dtype=np.float64).reshape(-1)
+
+    eff_model = model
+    if eff_model is None:
+        for entry in mapping.values():
+            cand_model = getattr(entry.get("joint"), "model", None)
+            if cand_model is not None:
+                eff_model = cand_model
+                break
+
+    eff_ros_names: list[str] = []
+    eff_sensor_names: list[str] = []
+    for ros_name, entry in mapping.items():
+        if ros_name not in buffers:
+            continue
+        sname = entry.get("effort_sensor_name")
+        if isinstance(sname, str) and sname:
+            eff_ros_names.append(ros_name)
+            eff_sensor_names.append(sname)
+
+    eff_by_name: dict[str, float] = {}
+    if eff_model is not None and eff_sensor_names and hasattr(eff_model, "get_sensor_values"):
+        eff_vals = np.asarray(eff_model.get_sensor_values(eff_sensor_names, data), dtype=np.float64).reshape(-1)
+        for idx, ros_name in enumerate(eff_ros_names):
+            if idx < eff_vals.size:
+                val = float(eff_vals[idx])
+                eff_by_name[ros_name] = val if np.isfinite(val) else 0.0
 
     for ros_name, entry in mapping.items():
         buf = buffers.get(ros_name)
@@ -669,7 +711,7 @@ def sync_state_to_buffers(mapping: dict, buffers: dict, data) -> None:
             vel = np.asarray(entry["joint"].get_dof_vel(data), dtype=np.float64).reshape(-1)
             buf["pos_state"][0] = float(pos[0]) if pos.size else 0.0
             buf["vel_state"][0] = float(vel[0]) if vel.size else 0.0
-        buf["eff_state"][0] = 0.0
+        buf["eff_state"][0] = eff_by_name.get(ros_name, 0.0)
 
 
 def apply_commands_from_buffers(mapping: dict, buffers: dict, data) -> None:
@@ -865,6 +907,133 @@ def _filter_broadcaster_joints(yaml_path: str | Path, urdf_xml: str) -> None:
         log.detail("ros2", f"broadcaster filter skipped: {exc}")
 
 
+_DEFAULT_GRIPPER_FORCE_THRESHOLD = 20.0
+_DEFAULT_GRIPPER_FORCE_FEEDBACK_RATIO = 0.1
+
+
+def _urdf_effort_state_joints(urdf_xml: str) -> set[str]:
+    """Return joint names that declare ``<state_interface name="effort"/>`` in ``<ros2_control>``."""
+    import xml.etree.ElementTree as ET
+
+    if not urdf_xml:
+        return set()
+    try:
+        root = ET.fromstring(urdf_xml)
+    except ET.ParseError:
+        return set()
+    effort_joints: set[str] = set()
+    for rc in root.findall("ros2_control"):
+        for joint in rc.findall("joint"):
+            jname = str(joint.get("name") or "").strip()
+            if not jname:
+                continue
+            for si in joint.findall("state_interface"):
+                if str(si.get("name") or "").strip() == "effort":
+                    effort_joints.add(jname)
+                    break
+    return effort_joints
+
+
+def _soft_stop_env_settings() -> tuple[bool, float, float]:
+    """Read ``FASIM_GRIPPER_*`` env overrides for simulation gripper soft-stop defaults."""
+    raw_en = os.environ.get("FASIM_GRIPPER_SOFT_STOP", "1").strip().lower()
+    enabled = raw_en not in ("0", "false", "no", "off")
+    try:
+        threshold = float(
+            os.environ.get("FASIM_GRIPPER_FORCE_THRESHOLD", str(_DEFAULT_GRIPPER_FORCE_THRESHOLD))
+            or _DEFAULT_GRIPPER_FORCE_THRESHOLD
+        )
+    except ValueError:
+        threshold = _DEFAULT_GRIPPER_FORCE_THRESHOLD
+    try:
+        ratio = float(
+            os.environ.get(
+                "FASIM_GRIPPER_FORCE_FEEDBACK_RATIO",
+                str(_DEFAULT_GRIPPER_FORCE_FEEDBACK_RATIO),
+            )
+            or _DEFAULT_GRIPPER_FORCE_FEEDBACK_RATIO
+        )
+    except ValueError:
+        ratio = _DEFAULT_GRIPPER_FORCE_FEEDBACK_RATIO
+    ratio = max(0.0, min(1.0, ratio))
+    return enabled, threshold, ratio
+
+
+def _apply_sim_gripper_soft_stop_defaults(yaml_path: str | Path, urdf_xml: str) -> list[str]:
+    """Inject default soft-stop params into emitted controllers YAML when unconfigured."""
+    if not yaml_path:
+        return []
+    enabled, force_threshold, force_feedback_ratio = _soft_stop_env_settings()
+    if not enabled:
+        return []
+    effort_joints = _urdf_effort_state_joints(urdf_xml)
+    if not effort_joints:
+        return []
+
+    import yaml
+
+    try:
+        path = Path(yaml_path)
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        log.detail("ros2", f"gripper soft-stop default skipped (read): {exc}")
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    cm_section = None
+    for key, val in data.items():
+        if key == "controller_manager" or str(key).endswith("/controller_manager"):
+            if isinstance(val, dict):
+                cm_section = val
+                break
+    cm_params = cm_section.get("ros__parameters") if isinstance(cm_section, dict) else None
+    if not isinstance(cm_params, dict):
+        return []
+
+    modified: list[str] = []
+    for ctrl_name, meta in cm_params.items():
+        if not isinstance(meta, dict):
+            continue
+        ctrl_type = str(meta.get("type") or "").strip()
+        if not ctrl_type.endswith("AdaptiveGripperController"):
+            continue
+        section = data.get(ctrl_name)
+        if section is None:
+            for key, val in data.items():
+                if str(key).rsplit("/", 1)[-1] == ctrl_name and isinstance(val, dict):
+                    section = val
+                    break
+        if not isinstance(section, dict):
+            continue
+        params = section.setdefault("ros__parameters", {})
+        if not isinstance(params, dict):
+            continue
+        if "force_threshold" in params or "force_feedback_ratio" in params:
+            continue
+        joint_name = str(params.get("joint") or "gripper_joint").strip()
+        if joint_name not in effort_joints:
+            continue
+        params["use_effort_interface"] = True
+        params["force_threshold"] = force_threshold
+        params["force_feedback_ratio"] = force_feedback_ratio
+        params["require_closing_effort_sign"] = True
+        modified.append(str(ctrl_name))
+
+    if modified:
+        try:
+            path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+            log.detail(
+                "ros2",
+                f"gripper soft-stop defaults enabled for {modified} "
+                f"(threshold={force_threshold:g}N, ratio={force_feedback_ratio:g})",
+            )
+        except Exception as exc:
+            log.detail("ros2", f"gripper soft-stop default skipped (write): {exc}")
+            return []
+    return modified
+
+
 def configure_rclcpp_log_level(
     *, warn_only: bool | None = None, cdll_loader=None
 ) -> bool:
@@ -1004,12 +1173,13 @@ def setup_ros2_control(
         log.detail("ros2", f"mapped {len(mapping)} joints (FASIM_MOTRIX_DEBUG=1 for per-joint lines)")
     buffers: dict = {}
     bind_motrix_joints(list(mapping.keys()), buffers)
-    sync_state_to_buffers(mapping, buffers, data)
+    sync_state_to_buffers(mapping, buffers, data, model=model)
     init_command_buffers_from_state(buffers)
 
     urdf_path = Path(payload["robot_description_path"])
     urdf_xml = urdf_path.read_text(encoding="utf-8")
     _filter_broadcaster_joints(payload.get("yaml_path", ""), urdf_xml)
+    _apply_sim_gripper_soft_stop_defaults(payload.get("yaml_path", ""), urdf_xml)
     if joint_limits_out is not None:
         joint_limits_out.update(read_urdf_joint_limits(urdf_path))
     ns = payload.get("namespace") or namespace or ""

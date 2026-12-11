@@ -18,6 +18,7 @@ from fasim_motrix.chassis import (
     build_mecanum_jacobian,
     chassis_config_from_dict,
     footprint_pose_from_base,
+    world_twist_to_body_twist,
     _yaw_from_quat_xyzw,
 )
 
@@ -142,3 +143,54 @@ def test_chassis_host_handle_close_and_take(tmp_path: Path):
     assert not sock_path.exists()
     assert not err_path.exists()
     assert os.fspath(sock_path) == taken_sock
+
+
+def _quat_z(yaw: float) -> np.ndarray:
+    return np.array([0.0, 0.0, math.sin(yaw * 0.5), math.cos(yaw * 0.5)], dtype=np.float64)
+
+
+def test_world_twist_to_body_twist_rotations_and_lever_arm():
+    # yaw = 0: world and body coincide
+    q0 = _quat_z(0.0)
+    lb, ab = world_twist_to_body_twist(q0, q0, (0.0, 0.0, 0.0), [0.5, -0.2, 0.0], [0.0, 0.0, 0.4])
+    assert np.allclose(lb, [0.5, -0.2, 0.0], atol=1e-6)
+    assert np.allclose(ab, [0.0, 0.0, 0.4], atol=1e-6)
+
+    # yaw = +90 deg: moving +Y_world corresponds to +vx_body
+    qp = _quat_z(math.pi / 2)
+    lb, _ = world_twist_to_body_twist(qp, qp, (0.0, 0.0, 0.0), [0.0, 0.8, 0.0], [0.0, 0.0, 0.0])
+    assert np.allclose(lb, [0.8, 0.0, 0.0], atol=1e-6)
+
+    # yaw = -90 deg: facing -Y_world and moving -Y_world -> body_vx > 0
+    qn = _quat_z(-math.pi / 2)
+    lb, _ = world_twist_to_body_twist(qn, qn, (0.0, 0.0, 0.0), [0.0, -0.6, 0.0], [0.0, 0.0, 0.0])
+    assert np.allclose(lb, [0.6, 0.0, 0.0], atol=1e-6)
+
+    # yaw = 180 deg: moving -X_world corresponds to +vx_body
+    qpi = _quat_z(math.pi)
+    lb, ab_pi = world_twist_to_body_twist(qpi, qpi, (0.0, 0.0, 0.0), [-0.7, 0.1, 0.0], [0.0, 0.0, 0.3])
+    assert np.allclose(lb, [0.7, -0.1, 0.0], atol=1e-6)
+    assert np.allclose(ab_pi, [0.0, 0.0, 0.3], atol=1e-6)
+
+    # Non-zero offset_xyz lever arm: ang x offset = [0, 0, 2] x [1, 0, 0] = [0, 2, 0]
+    lb_off, ab_off = world_twist_to_body_twist(
+        q0, q0, (1.0, 0.0, 0.0), [0.0, 0.0, 0.0], [0.0, 0.0, 2.0]
+    )
+    assert np.allclose(lb_off, [0.0, 2.0, 0.0], atol=1e-6)
+    assert np.allclose(ab_off, [0.0, 0.0, 2.0], atol=1e-6)
+
+
+def test_chassis_config_parses_swerve_hysteresis_and_auto_center():
+    cfg = chassis_config_from_dict(
+        {
+            "enabled": True,
+            "swerve": True,
+            "swerve_auto_center": False,
+            "swerve_flip_hysteresis": 0.15,
+            "swerve_steer_rate": 10.0,
+        }
+    )
+    assert cfg.swerve is True
+    assert cfg.swerve_auto_center is False
+    assert abs(cfg.swerve_flip_hysteresis - 0.15) < 1e-9
+    assert abs(cfg.swerve_steer_rate - 10.0) < 1e-9

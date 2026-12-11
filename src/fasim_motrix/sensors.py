@@ -410,3 +410,38 @@ def attach_usd_cameras(
         formatted = ", ".join(f"{name}({w}x{h})" for name, w, h in summary)
         log.detail("cameras", f"{added} attached: {formatted}")
     return added
+
+
+ACTUATOR_FORCE_SENSOR_PREFIX = "__fasim_actfrc__"
+
+
+def attach_actuator_force_sensors(
+    world,
+    *,
+    prefix: str = ACTUATOR_FORCE_SENSOR_PREFIX,
+) -> int:
+    """Attach an ``msd.ActuatorSensor`` for every actuator without one yet."""
+    import motrixsim.msd as msd
+
+    existing = list(world.sensors.actuator)
+    covered_actuators = {str(s.actuator) for s in existing}
+    used_names = {str(s.name) for s in existing}
+    added = 0
+    for actuator in world.actuators:
+        aname = str(actuator.name)
+        if not aname or aname in covered_actuators:
+            continue
+        sname = f"{prefix}{aname}"
+        if sname in used_names:
+            continue
+        sensor = msd.ActuatorSensor()
+        sensor.name = sname
+        sensor.actuator = aname
+        existing.append(sensor)
+        covered_actuators.add(aname)
+        used_names.add(sname)
+        added += 1
+    if added:
+        world.sensors.actuator = existing
+        log.debug("sensors", f"attached {added} actuator force sensor(s)")
+    return added
