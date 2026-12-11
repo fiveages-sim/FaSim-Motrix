@@ -24,6 +24,7 @@ variant_choices:
   ROS: [none, enable, fiveages]
   Robot: [none, robot]
   Sensor: [none, sensors]
+pip_cameras: [head_camera]
 physics_hz: 200
 ros2:
   robot: agibot_g2

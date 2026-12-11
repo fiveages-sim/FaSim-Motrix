@@ -251,3 +251,61 @@ def apply_wheel_collision_pad(stage, pad: float) -> int:
         attr.Set(float(radius) + float(pad))
         changed += 1
     return changed
+
+
+def normalize_gripper_actuators(
+    world,
+    *,
+    max_kp: float | None = 8000.0,
+    max_kv: float | None = 150.0,
+    max_linear_span: float = 0.20,
+) -> int:
+    """Cap over-damped linear gripper Position actuator gains imported from PhysX."""
+    import motrixsim.msd as msd
+
+    if (max_kp is None or float(max_kp) <= 0.0) and (max_kv is None or float(max_kv) <= 0.0):
+        return 0
+
+    changed = 0
+    for act in world.actuators:
+        if getattr(act.actuator_type, "variant", None) != "position":
+            continue
+        if getattr(act.target, "variant", None) != "joint":
+            continue
+        leaf = str(getattr(act.target, "value", "")).rsplit("/", 1)[-1].lower()
+        if "gripper" not in leaf and "finger" not in leaf:
+            continue
+        ctrl = getattr(act, "ctrlrange", None)
+        if ctrl is None:
+            continue
+        span = float(ctrl.upper) - float(ctrl.lower)
+        if not (0.0 < span <= float(max_linear_span)):
+            continue
+        param = act.actuator_type.value
+        old_kp = float(param.kp)
+        old_kv = float(param.damping_value)
+        new_kp = min(old_kp, float(max_kp)) if (max_kp is not None and float(max_kp) > 0.0) else old_kp
+        if (
+            param.damping_type == msd.DampingType.Kv
+            and max_kv is not None
+            and float(max_kv) > 0.0
+        ):
+            new_kv = min(old_kv, float(max_kv))
+        else:
+            new_kv = old_kv
+        if new_kp >= old_kp - 1e-9 and new_kv >= old_kv - 1e-9:
+            continue
+        new_param = msd.PositionParam()
+        new_param.kp = new_kp
+        new_param.damping_value = new_kv
+        new_param.damping_type = param.damping_type
+        new_param.timeconst = param.timeconst
+        new_param.implicit_stiffness = param.implicit_stiffness
+        act.actuator_type = msd.ActuatorType.position(new_param)
+        changed += 1
+    if changed:
+        log.detail(
+            "actuator",
+            f"normalized {changed} linear gripper actuator(s) (max_kp={max_kp}, max_kv={max_kv})",
+        )
+    return changed

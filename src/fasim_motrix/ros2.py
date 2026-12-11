@@ -44,6 +44,9 @@ def _find_motrix_r2c_src(ws_root: Path) -> Path | None:
     return None
 
 
+_HOST_ROS_ENV_CACHE: dict[tuple[str, str, str, str, str], dict[str, str]] = {}
+
+
 def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
     """Build a ``bash -c`` command that sources ROS + workspace then runs ``inner``.
 
@@ -63,6 +66,42 @@ def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
         + py_export
         + inner,
     ]
+
+
+def resolve_host_ros_env(setup_bash: str | Path) -> dict[str, str]:
+    """Resolve and cache the sourced ROS 2 host environment in-process."""
+    setup_resolved = str(Path(setup_bash).expanduser().resolve())
+    cache_key = (
+        setup_resolved,
+        os.environ.get("ROS_DOMAIN_ID", ""),
+        os.environ.get("RMW_IMPLEMENTATION", ""),
+        os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE", ""),
+        os.environ.get("ROS_HOME", ""),
+    )
+    cached = _HOST_ROS_ENV_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    proc = subprocess.run(
+        host_bash(setup_bash, "env -0"),
+        capture_output=True,
+        check=True,
+        timeout=15.0,
+    )
+    env: dict[str, str] = {}
+    for entry in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if "=" not in entry:
+            continue
+        k, v = entry.split("=", 1)
+        if k:
+            env[k] = v
+    _HOST_ROS_ENV_CACHE[cache_key] = env
+    return dict(env)
+
+
+def resolve_host_executable(name: str, ros_env: dict[str, str]) -> str | None:
+    """Resolve an executable using ``ros_env['PATH']``."""
+    return shutil.which(name, path=ros_env.get("PATH"))
 
 
 def resolve_ros2_setup(explicit: str = "") -> Path:
@@ -245,14 +284,17 @@ def read_usd_ros2_info_file(
     return matches[0][1]
 
 
-_EMIT_CACHE_VERSION = 1
+_EMIT_CACHE_VERSION = 2
 _EMIT_DEP_EXTS = frozenset(
     {".yaml", ".yml", ".xacro", ".urdf", ".xml", ".info", ".py", ".json"}
 )
+_EMIT_DEP_TEXT_REF_EXTS = frozenset({".xacro", ".urdf", ".xml", ".yaml", ".yml"})
 _EMIT_DEP_SKIP_DIRS = frozenset(
     {"meshes", "meshes_dae", "textures", "__pycache__", ".git"}
 )
 _PLANNING_URDF_RE = re.compile(r"planning_urdf_path:\s*['\"]?([^'\"\n#]+)")
+_FIND_PKG_RE = re.compile(r"\$\(find\s+([A-Za-z0-9_]+)\)")
+_YAML_DESC_PKG_RE = re.compile(r"package:\s*['\"]?([A-Za-z0-9_]+_description)['\"]?")
 
 
 def _emit_cache_root() -> Path | None:
@@ -264,7 +306,25 @@ def _emit_cache_root() -> Path | None:
     return Path.home() / ".cache" / "motrixsim" / "fasim_ros2_emit"
 
 
-def _emit_dependency_fingerprint(setup_bash: Path) -> str:
+def _scan_desc_package_refs(path: str) -> list[str]:
+    """Extract referenced ``$(find <pkg>)`` or ``package: <pkg>_description`` names."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    pkgs: list[str] = []
+    for match in _FIND_PKG_RE.finditer(text):
+        pkg = match.group(1).strip()
+        if pkg and pkg not in pkgs:
+            pkgs.append(pkg)
+    for match in _YAML_DESC_PKG_RE.finditer(text):
+        pkg = match.group(1).strip()
+        if pkg and pkg not in pkgs:
+            pkgs.append(pkg)
+    return pkgs
+
+
+def _emit_dependency_fingerprint(setup_bash: Path, *, robot: str = "") -> str:
     """Hash mtime/size of ROS control/description config files under workspace."""
     setup_resolved = setup_bash.resolve()
     install_dir = setup_resolved.parent
@@ -274,15 +334,44 @@ def _emit_dependency_fingerprint(setup_bash: Path) -> str:
         st = setup_resolved.stat()
         entries.append([str(setup_resolved), st.st_mtime_ns, st.st_size])
 
-    roots: list[Path] = [
+    base_roots: list[Path] = [
         install_dir / "motrix_ros2_control",
         ws_root / "src" / "arms_ros2_control" / "hardwares" / "motrix_ros2_control",
         ws_root / "src" / "motrix_ros2_control",
         install_dir / "robot_common_launch",
-        *sorted(install_dir.glob("*_description")),
     ]
+    robot_clean = (robot or "").strip()
+    desc_roots: list[Path] = []
+    if robot_clean:
+        candidates: list[Path] = []
+        for pattern in (
+            f"{robot_clean}_description",
+            f"{robot_clean}_common_description",
+        ):
+            p = install_dir / pattern
+            if p.exists() and p not in candidates:
+                candidates.append(p)
+        for p in sorted(install_dir.glob(f"{robot_clean}_*_description")):
+            if p.exists() and p not in candidates:
+                candidates.append(p)
+        desc_roots = candidates or sorted(install_dir.glob("*_description"))
+    else:
+        desc_roots = sorted(install_dir.glob("*_description"))
+
+    queue: list[tuple[Path, bool]] = [(r, False) for r in base_roots] + [
+        (r, True) for r in desc_roots
+    ]
+    queued_real_roots: set[str] = set()
+    for root, _ in queue:
+        if root.exists():
+            queued_real_roots.add(os.path.realpath(root))
+
     seen_real_dirs: set[str] = set()
-    for root in roots:
+    seen_files: set[str] = set()
+    idx = 0
+    while idx < len(queue):
+        root, follow_refs = queue[idx]
+        idx += 1
         if not root.exists():
             continue
         for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
@@ -293,14 +382,29 @@ def _emit_dependency_fingerprint(setup_bash: Path) -> str:
             seen_real_dirs.add(real_dir)
             dirnames[:] = sorted(d for d in dirnames if d not in _EMIT_DEP_SKIP_DIRS)
             for fn in sorted(filenames):
-                if os.path.splitext(fn)[1].lower() not in _EMIT_DEP_EXTS:
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in _EMIT_DEP_EXTS:
                     continue
                 fp = os.path.join(dirpath, fn)
+                if fp in seen_files:
+                    continue
+                seen_files.add(fp)
                 try:
                     st = os.stat(fp)
                     entries.append([fp, st.st_mtime_ns, st.st_size])
                 except OSError:
                     continue
+                if follow_refs and ext in _EMIT_DEP_TEXT_REF_EXTS:
+                    for pkg in _scan_desc_package_refs(fp):
+                        pkg_dir = install_dir / pkg
+                        if not pkg_dir.exists():
+                            continue
+                        real_pkg = os.path.realpath(pkg_dir)
+                        if real_pkg not in queued_real_roots:
+                            queued_real_roots.add(real_pkg)
+                            queue.append((pkg_dir, True))
+
+    entries.sort(key=lambda item: item[0])
     blob = json.dumps(entries, separators=(",", ":")).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:16]
 
@@ -446,7 +550,7 @@ def run_motrix_emit_control(
             "mode": mode or "demo",
             "simple_position": bool(simple_position),
             "info_file": info_clean,
-            "deps": _emit_dependency_fingerprint(setup_bash),
+            "deps": _emit_dependency_fingerprint(setup_bash, robot=robot),
         }
         cache_key = hashlib.sha1(
             json.dumps(key_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -478,20 +582,14 @@ def run_motrix_emit_control(
     ]
     if info_clean:
         args.extend(["--info-file", info_clean])
-    src_pkg = _find_motrix_r2c_src(setup_bash.resolve().parent.parent)
-    py_export = f'export PYTHONPATH="{src_pkg}:$PYTHONPATH"; ' if src_pkg is not None else ""
-    cmd = [
-        "bash",
-        "-c",
-        "unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH; "
-        "export PATH=/usr/bin:/bin; "
-        + f'source /opt/ros/jazzy/setup.bash && source "{setup_bash}" && '
-        + py_export
-        + subprocess.list2cmdline(args),
-    ]
     if log.is_debug():
         log.debug("ros2", f"emit: {subprocess.list2cmdline(args)}")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        ros_env = resolve_host_ros_env(setup_bash)
+        proc = subprocess.run(args, env=ros_env, capture_output=True, text=True, check=False)
+    except Exception:
+        cmd = host_bash(setup_bash, subprocess.list2cmdline(args))
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise SystemExit(
             f"motrix_emit_control failed ({proc.returncode}):\n"

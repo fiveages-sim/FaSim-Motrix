@@ -6,12 +6,18 @@ import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fasim_motrix import log
-from fasim_motrix.ros2 import host_bash, resolve_ros2_setup
+from fasim_motrix.ros2 import (
+    host_bash,
+    resolve_host_executable,
+    resolve_host_ros_env,
+    resolve_ros2_setup,
+)
 
 if TYPE_CHECKING:
     from fasim_motrix.usd_launch import UsdNavigationConfig
@@ -47,11 +53,32 @@ def build_nav2_launch_argv(
     return argv
 
 
-def _is_nav2_already_running(setup_bash: Path) -> bool:
+def _is_nav2_already_running(
+    setup_bash: Path,
+    *,
+    ros_env: dict[str, str] | None = None,
+) -> bool:
     """Return True if a Nav2 ``controller_server`` node is already present on ROS."""
-    cmd = host_bash(setup_bash, "ros2 node list 2>/dev/null || true")
+    env = ros_env
+    if env is None:
+        try:
+            env = resolve_host_ros_env(setup_bash)
+        except Exception:
+            env = None
+    ros2_bin = resolve_host_executable("ros2", env) if env is not None else None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+        if ros2_bin is not None and env is not None:
+            proc = subprocess.run(
+                [ros2_bin, "node", "list"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        else:
+            cmd = host_bash(setup_bash, "ros2 node list 2>/dev/null || true")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
     except Exception:
         return False
     if proc.returncode != 0:
@@ -83,59 +110,151 @@ class Nav2HostProcess:
         robot_stem: str = "",
         setup_bash: Path | None = None,
         skip_existing_check: bool = False,
+        async_start: bool = False,
     ) -> None:
         self.config = config
         self.robot_stem = robot_stem
         self._setup_bash = setup_bash or resolve_ros2_setup("")
+        self._skip_existing_check = bool(skip_existing_check)
+        self._lock = threading.Lock()
+        self._stop_requested = False
+        self._start_thread: threading.Thread | None = None
+        self._start_error: BaseException | None = None
+        self._status_detail = ""
+        self._status_logged = False
         self._proc: subprocess.Popen | None = None
         self._log_file = None
         self.log_path: Path | None = None
         self.argv: list[str] = []
         self.reused_existing = False
 
-        if not skip_existing_check and _is_nav2_already_running(self._setup_bash):
-            self.reused_existing = True
-            log.detail("nav2", "controller_server already running on ROS; reusing existing Nav2")
+        if async_start:
+            self._start_thread = threading.Thread(
+                target=self._run_async_start,
+                name="fasim-nav2-start",
+                daemon=True,
+            )
+            self._start_thread.start()
+        else:
+            self._start_sync()
+            self._emit_status_detail()
+
+    def _run_async_start(self) -> None:
+        try:
+            self._start_sync()
+        except BaseException as exc:
+            with self._lock:
+                self._start_error = exc
+
+    def _start_sync(self) -> None:
+        try:
+            ros_env = resolve_host_ros_env(self._setup_bash)
+        except Exception:
+            ros_env = None
+
+        with self._lock:
+            if self._stop_requested:
+                return
+
+        if not self._skip_existing_check and _is_nav2_already_running(
+            self._setup_bash, ros_env=ros_env
+        ):
+            with self._lock:
+                self.reused_existing = True
+                self._status_detail = "controller_server already running on ROS; reusing existing Nav2"
             return
 
-        self.argv = build_nav2_launch_argv(config, robot_stem=robot_stem)
-        self.log_path = _default_nav2_log_path(config.map_path)
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log_file = open(self.log_path, "a", encoding="utf-8", buffering=1)
-        self._log_file.write(
+        argv = build_nav2_launch_argv(self.config, robot_stem=self.robot_stem)
+        log_path = _default_nav2_log_path(self.config.map_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        log_file.write(
             f"\n=== fasim-motrix Nav2 {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
-            f"$ {subprocess.list2cmdline(self.argv)}\n"
+            f"$ {subprocess.list2cmdline(argv)}\n"
         )
-        self._log_file.flush()
+        log_file.flush()
 
-        inner = "exec " + subprocess.list2cmdline(self.argv)
-        cmd = host_bash(self._setup_bash, inner)
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=self._log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        map_label = Path(config.map_path).name if config.map_path else "(default)"
-        log.detail(
-            "nav2",
-            f"pid={self._proc.pid} profile={config.nav2_profile} map={map_label} "
-            f"rviz={config.use_rviz} log={self.log_path}",
-        )
+        ros2_bin = resolve_host_executable("ros2", ros_env) if ros_env is not None else None
+        if ros2_bin is not None and ros_env is not None:
+            cmd = [ros2_bin, *argv[1:]]
+            spawn_env = ros_env
+        else:
+            inner = "exec " + subprocess.list2cmdline(argv)
+            cmd = host_bash(self._setup_bash, inner)
+            spawn_env = None
+
+        with self._lock:
+            if self._stop_requested:
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+                return
+            self.argv = argv
+            self.log_path = log_path
+            self._log_file = log_file
+            popen_kwargs: dict[str, object] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_file,
+                "stderr": subprocess.STDOUT,
+                "start_new_session": True,
+            }
+            if spawn_env is not None:
+                popen_kwargs["env"] = spawn_env
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
+            map_label = Path(self.config.map_path).name if self.config.map_path else "(default)"
+            self._status_detail = (
+                f"pid={self._proc.pid} profile={self.config.nav2_profile} map={map_label} "
+                f"rviz={self.config.use_rviz} log={self.log_path}"
+            )
+
+    def _emit_status_detail(self) -> None:
+        with self._lock:
+            if self._status_logged or not self._status_detail:
+                return
+            detail = self._status_detail
+            self._status_logged = True
+        log.detail("nav2", detail)
+
+    def wait_started(self, timeout: float = 15.0) -> None:
+        """Wait for async launch setup to complete and emit its summary detail."""
+        with self._lock:
+            t = self._start_thread
+        if t is not None:
+            t.join(timeout=timeout)
+            if not t.is_alive():
+                with self._lock:
+                    self._start_thread = None
+        with self._lock:
+            err = self._start_error
+        if err is not None:
+            raise err
+        self._emit_status_detail()
 
     @property
     def pid(self) -> int | None:
-        return self._proc.pid if self._proc is not None else None
+        with self._lock:
+            return self._proc.pid if self._proc is not None else None
 
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            proc = self._proc
+        return proc is not None and proc.poll() is None
 
     def stop(self) -> None:
-        proc = self._proc
-        log_file = self._log_file
-        self._proc = None
-        self._log_file = None
+        with self._lock:
+            self._stop_requested = True
+            t = self._start_thread
+        if t is not None:
+            t.join(timeout=5.0)
+            with self._lock:
+                if not t.is_alive():
+                    self._start_thread = None
+        with self._lock:
+            proc = self._proc
+            log_file = self._log_file
+            self._proc = None
+            self._log_file = None
         if proc is not None:
             if proc.poll() is None:
                 try:

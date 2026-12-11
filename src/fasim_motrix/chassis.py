@@ -28,7 +28,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from fasim_motrix import log
-from fasim_motrix.ros2 import host_bash, resolve_ros2_setup
+from fasim_motrix.ros2 import host_bash, resolve_host_ros_env, resolve_ros2_setup
 
 # Galbot Golf / Foxtrot OmniChassis fallback (Physics/physics.usda), used only
 # when the prepared USD has no isaacmecanumwheel joints.
@@ -733,16 +733,26 @@ def prestart_chassis_host(
         if ns:
             args.extend(["--namespace", ns])
         args.extend(["--ros-args", "-p", "use_sim_time:=true"])
-        inner = "exec " + subprocess.list2cmdline(args)
-        cmd = host_bash(resolved_setup, inner)
         err_f = open(err_path, "w", encoding="utf-8")
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=err_f,
-                start_new_session=True,
-            )
+            try:
+                ros_env = resolve_host_ros_env(resolved_setup)
+                proc = subprocess.Popen(
+                    args,
+                    env=ros_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
+            except Exception:
+                inner = "exec " + subprocess.list2cmdline(args)
+                cmd = host_bash(resolved_setup, inner)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
         finally:
             err_f.close()
         return ChassisHostHandle(

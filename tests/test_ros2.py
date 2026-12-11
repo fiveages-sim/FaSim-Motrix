@@ -4,14 +4,19 @@ import json
 import subprocess
 from pathlib import Path
 
+from fasim_motrix import nav2 as nav2_mod
+from fasim_motrix import ros2 as ros2_mod
 from fasim_motrix.cli import _build_run_parser
 from fasim_motrix.profile import profile_from_dict
 from fasim_motrix.registry import load_profile
 from fasim_motrix.ros2 import (
+    _emit_dependency_fingerprint,
     configure_rclcpp_log_level,
     read_usd_ros2_info_file,
+    resolve_host_ros_env,
     run_motrix_emit_control,
 )
+from fasim_motrix.usd_launch import UsdNavigationConfig
 
 
 def test_read_usd_ros2_info_file_reads_authored_value(tmp_path: Path) -> None:
@@ -335,3 +340,140 @@ def test_configure_rclcpp_log_level_warn_by_default_unless_debug(monkeypatch) ->
     monkeypatch.setenv("FASIM_MOTRIX_DEBUG", "1")
     assert configure_rclcpp_log_level(cdll_loader=fake_loader) is False
     assert recorded == []
+
+
+def test_resolve_host_ros_env_caches_by_domain_and_setup(monkeypatch, tmp_path: Path) -> None:
+    ros2_mod._HOST_ROS_ENV_CACHE.clear()
+    setup = tmp_path / "setup.bash"
+    setup.write_text("", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, capture_output, check, timeout):
+        calls.append(cmd)
+        payload = f"PATH=/usr/bin:/bin\0ROS_DOMAIN_ID={len(calls)}\0".encode("utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("ROS_DOMAIN_ID", "41")
+
+    env1 = resolve_host_ros_env(setup)
+    env2 = resolve_host_ros_env(setup)
+    assert len(calls) == 1
+    assert env1["PATH"] == "/usr/bin:/bin"
+    env1["MUTATED"] = "yes"
+    assert "MUTATED" not in resolve_host_ros_env(setup)
+    assert len(calls) == 1
+
+    # Different ROS_DOMAIN_ID invalidates the cache key.
+    monkeypatch.setenv("ROS_DOMAIN_ID", "42")
+    env3 = resolve_host_ros_env(setup)
+    assert len(calls) == 2
+    assert env3["ROS_DOMAIN_ID"] == "2"
+
+
+def test_emit_dependency_fingerprint_transitive_robot_scope(tmp_path: Path) -> None:
+    install = tmp_path / "install"
+    install.mkdir()
+    setup = install / "setup.bash"
+    setup.write_text("# setup\n", encoding="utf-8")
+
+    w2_xacro = install / "fiveages_w2_description" / "share" / "fiveages_w2_description" / "xacro"
+    w2_xacro.mkdir(parents=True)
+    (w2_xacro / "robot.xacro").write_text(
+        '<xacro:include filename="$(find m6_ccs_description)/xacro/arm.xacro"/>\n',
+        encoding="utf-8",
+    )
+
+    m6_xacro = install / "m6_ccs_description" / "share" / "m6_ccs_description" / "xacro"
+    m6_xacro.mkdir(parents=True)
+    arm_file = m6_xacro / "arm.xacro"
+    arm_file.write_text("<robot name='m6'/>\n", encoding="utf-8")
+
+    other_xacro = install / "other_robot_description" / "share" / "other_robot_description" / "xacro"
+    other_xacro.mkdir(parents=True)
+    other_file = other_xacro / "robot.xacro"
+    other_file.write_text("<robot name='other'/>\n", encoding="utf-8")
+
+    fp0 = _emit_dependency_fingerprint(setup, robot="fiveages_w2")
+
+    # Editing an unrelated robot package must not change fiveages_w2 fingerprint.
+    other_file.write_text("<robot name='other_v2_much_longer'/>\n", encoding="utf-8")
+    assert _emit_dependency_fingerprint(setup, robot="fiveages_w2") == fp0
+
+    # Editing a transitively referenced package must change fiveages_w2 fingerprint.
+    arm_file.write_text("<robot name='m6_v2_changed_size'/>\n", encoding="utf-8")
+    assert _emit_dependency_fingerprint(setup, robot="fiveages_w2") != fp0
+
+
+def test_nav2_host_process_async_start_and_early_stop(monkeypatch, tmp_path: Path) -> None:
+    import threading
+
+    cfg = UsdNavigationConfig(enabled=True, map_path=str(tmp_path))
+    setup = tmp_path / "setup.bash"
+    setup.write_text("", encoding="utf-8")
+    monkeypatch.setattr(nav2_mod, "_default_nav2_log_path", lambda _m: tmp_path / "nav2.log")
+    monkeypatch.setattr(ros2_mod, "resolve_host_ros_env", lambda _s: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(nav2_mod, "resolve_host_ros_env", lambda _s: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(nav2_mod, "resolve_host_executable", lambda _n, _e: "/usr/bin/ros2")
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = 0
+
+        def wait(self, timeout=None) -> int:
+            self._rc = 0
+            return 0
+
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **kwargs):
+        spawned.append(list(cmd))
+        return _FakeProc(98765)
+
+    monkeypatch.setattr(nav2_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(nav2_mod, "_is_nav2_already_running", lambda *_a, **_kw: False)
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(nav2_mod.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+
+    # 1. Normal async_start -> wait_started -> stop
+    proc = nav2_mod.Nav2HostProcess(cfg, robot_stem="fiveages_w2", setup_bash=setup, async_start=True)
+    proc.wait_started(timeout=5.0)
+    assert proc.pid == 98765
+    assert len(spawned) == 1
+    assert spawned[0][0] == "/usr/bin/ros2"
+    proc.stop()
+    assert killed and killed[0][0] == 98765
+
+    # 2. Early stop() while _is_nav2_already_running is blocked prevents Popen from spawning orphans
+    spawned.clear()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_running(*_a, **_kw) -> bool:
+        entered.set()
+        release.wait(timeout=2.0)
+        return False
+
+    monkeypatch.setattr(nav2_mod, "_is_nav2_already_running", slow_running)
+    proc2 = nav2_mod.Nav2HostProcess(cfg, robot_stem="fiveages_w2", setup_bash=setup, async_start=True)
+    assert entered.wait(timeout=2.0)
+
+    def _release_soon() -> None:
+        release.set()
+
+    timer = threading.Timer(0.05, _release_soon)
+    timer.start()
+    try:
+        proc2.stop()
+    finally:
+        timer.cancel()
+    assert spawned == []
+    assert proc2.pid is None

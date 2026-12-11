@@ -997,6 +997,88 @@ def fix_physx_contact_offsets(world, stage) -> int:
     return fixed
 
 
+_GRIPPER_FINGER_TOKENS = ("finger", "gripper_pad", "pad_left", "pad_right", "jaw")
+
+
+def _is_gripper_finger_geom(link_name: str, geom_name: str) -> bool:
+    combined = f"{link_name}/{geom_name}".lower()
+    return any(tok in combined for tok in _GRIPPER_FINGER_TOKENS)
+
+
+def tune_gripper_finger_contacts(
+    world,
+    *,
+    stiffness: float | None = 25000.0,
+    damping: float | None = 300.0,
+    max_sliding_friction: float | None = 0.65,
+    priority: int = 1,
+) -> int:
+    """Stiffen gripper finger contact impedance, cap sliding friction, and boost priority."""
+    import motrixsim.msd as msd
+
+    from fasim_motrix.joints import iter_links
+
+    if (
+        (stiffness is None or float(stiffness) <= 0.0)
+        and (max_sliding_friction is None or float(max_sliding_friction) <= 0.0)
+        and int(priority) <= 0
+    ):
+        return 0
+
+    patched = 0
+    for body in world.hierarchy.bodies:
+        for link in iter_links(body.link):
+            lname = str(link.name or "")
+            for geom in link.geoms or []:
+                cg = int(geom.collision_mask.collide_group)
+                cw = int(geom.collision_mask.collide_with)
+                if cg == 0 and cw == 0:
+                    continue
+                if not _is_gripper_finger_geom(lname, str(geom.name or "")):
+                    continue
+                pm = geom.physics_material
+                geom_changed = False
+                if (
+                    stiffness is not None
+                    and float(stiffness) > 0.0
+                    and damping is not None
+                    and float(damping) > 0.0
+                ):
+                    sd = msd.StiffnessDamping()
+                    sd.k = float(stiffness)
+                    sd.d = float(damping)
+                    imp = msd.Impedance()
+                    imp.d0 = 0.92
+                    imp.dmax = 0.98
+                    imp.width = 0.0005
+                    imp.middle = 0.5
+                    imp.power = 2.0
+                    isp = msd.ImpedanceSpring()
+                    isp.spring = sd
+                    isp.impedance = imp
+                    pm.contact_model = msd.ConstraintForceModel.impedance(isp)
+                    geom_changed = True
+                if max_sliding_friction is not None and float(max_sliding_friction) > 0.0:
+                    fric = list(pm.friction or [])
+                    if fric and float(fric[0]) > float(max_sliding_friction):
+                        fric[0] = float(max_sliding_friction)
+                        pm.friction = fric
+                        geom_changed = True
+                if geom_changed:
+                    geom.physics_material = pm
+                if int(priority) > 0 and int(geom.priority) < int(priority):
+                    geom.priority = int(priority)
+                    geom_changed = True
+                if geom_changed:
+                    patched += 1
+    if patched:
+        log.detail(
+            "collision",
+            f"tuned {patched} gripper finger geom(s) (k={stiffness}, d={damping}, max_fric={max_sliding_friction}, prio={priority})",
+        )
+    return patched
+
+
 def simplify_small_convex_decomposition(stage, max_extent: float) -> int:
     """Use single convex hull for tiny ACD meshes.
 

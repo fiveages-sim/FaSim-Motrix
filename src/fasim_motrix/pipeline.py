@@ -37,6 +37,7 @@ from fasim_motrix.collisions import (
     suppress_degenerate_collision_meshes,
     suppress_fixed_joint_collisions,
     suppress_link_collisions,
+    tune_gripper_finger_contacts,
 )
 from fasim_motrix.ground import (
     add_collision_only_ground,
@@ -46,6 +47,7 @@ from fasim_motrix.ground import (
 from fasim_motrix.joints import (
     apply_mimic_equalities,
     apply_wheel_collision_pad,
+    normalize_gripper_actuators,
     remount_non_rigid_joint_bodies,
 )
 from fasim_motrix.materials import (
@@ -437,6 +439,13 @@ def build_model(
     apply_usd_collision_groups(world, stage)
     fix_zero_erp_contacts(world)
     fix_physx_contact_offsets(world, stage)
+    tune_gripper_finger_contacts(
+        world,
+        stiffness=spec.gripper_contact_stiffness,
+        damping=spec.gripper_contact_damping,
+        max_sliding_friction=spec.gripper_max_friction,
+        priority=spec.gripper_contact_priority,
+    )
     apply_physx_convex_limits(world, stage)
     if spec.prepare.disable_near_clip and not world.visual.disable_near_clip:
         # Same knob as MJCF <visual><global _disable_near_clip="true"/>.
@@ -462,6 +471,11 @@ def build_model(
     n_mimic = 0
     if do_mimic:
         n_mimic = apply_mimic_equalities(world, usd_path, spec=spec, stage=stage)
+    normalize_gripper_actuators(
+        world,
+        max_kp=spec.gripper_max_kp,
+        max_kv=spec.gripper_max_kv,
+    )
     attach_actuator_force_sensors(world)
     if timings is not None:
         timings["scene"] = (

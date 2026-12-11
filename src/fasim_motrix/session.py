@@ -26,6 +26,7 @@ from fasim_motrix.profile import RobotProfile
 from fasim_motrix.ros2 import (
     apply_commands_from_buffers,
     init_command_buffers_from_state,
+    resolve_host_ros_env,
     resolve_ros2_setup,
     setup_ros2_control,
     sync_state_to_buffers,
@@ -595,12 +596,38 @@ def run_session(profile: RobotProfile, args: Any) -> None:
     )
     if getattr(args, "no_chassis_bridge", False):
         want_chassis = False
-    chassis_setup_bash = (
+    ros2_setup_bash = (
         resolve_ros2_setup(getattr(args, "ros2_setup", "") or "")
-        if want_chassis
+        if (want_ros2 or want_chassis)
         else None
     )
+    chassis_setup_bash = ros2_setup_bash if want_chassis else None
     chassis_ns = getattr(args, "ros2_namespace", "") or profile.ros2.namespace or ""
+
+    nav2_cli = getattr(args, "nav2", None)
+    usd_nav = (
+        read_usd_navigation_config(usd_path, robot_prim_name=profile.robot_prim_name)
+        if want_ros2
+        else None
+    )
+    want_nav2 = want_ros2 and (
+        nav2_cli is True or (nav2_cli is None and usd_nav is not None and usd_nav.enabled)
+    )
+    nav_cfg: UsdNavigationConfig | None = None
+    if want_nav2:
+        nav_cfg = usd_nav if usd_nav is not None else UsdNavigationConfig(enabled=True)
+        nav_updates: dict[str, Any] = {"enabled": True}
+        nav2_map = getattr(args, "nav2_map", "") or ""
+        if nav2_map:
+            nav_updates["map_path"] = str(Path(nav2_map).expanduser().resolve())
+        nav2_profile = getattr(args, "nav2_profile", "") or ""
+        if nav2_profile:
+            nav_updates["nav2_profile"] = str(nav2_profile).strip()
+        if getattr(args, "nav2_rviz", False):
+            nav_updates["use_rviz"] = True
+        elif getattr(args, "headless", False):
+            nav_updates["use_rviz"] = False
+        nav_cfg = dataclasses.replace(nav_cfg, **nav_updates)
 
     mcm = mapping = buffers = companions = None
     chassis = None
@@ -610,12 +637,26 @@ def run_session(profile: RobotProfile, args: Any) -> None:
     ros2_panel = None
     gizmo_panel = None
     try:
+        if ros2_setup_bash is not None and (want_chassis or want_nav2 or want_ros2):
+            try:
+                resolve_host_ros_env(ros2_setup_bash)
+            except Exception:
+                pass
+
         if want_chassis:
             # Boot host ROS process (rclpy startup ~0.6s) while USD/model/CM initialize.
             prestarted_chassis = prestart_chassis_host(
                 profile.chassis,
                 setup_bash=chassis_setup_bash,
                 namespace=chassis_ns,
+            )
+        if want_nav2 and nav_cfg is not None:
+            # Overlap Nav2 launch + lifecycle discovery (~2.6s) with load_prepared + ros2 setup.
+            nav2_proc = Nav2HostProcess(
+                nav_cfg,
+                robot_stem=profile.key,
+                setup_bash=ros2_setup_bash,
+                async_start=True,
             )
 
         env_label = (
@@ -687,35 +728,6 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             )
             prestarted_chassis = None
 
-        nav2_cli = getattr(args, "nav2", None)
-        usd_nav = (
-            read_usd_navigation_config(usd_path, robot_prim_name=profile.robot_prim_name)
-            if want_ros2
-            else None
-        )
-        want_nav2 = want_ros2 and (
-            nav2_cli is True or (nav2_cli is None and usd_nav is not None and usd_nav.enabled)
-        )
-        if want_nav2:
-            nav_cfg = usd_nav if usd_nav is not None else UsdNavigationConfig(enabled=True)
-            nav_updates: dict[str, Any] = {"enabled": True}
-            nav2_map = getattr(args, "nav2_map", "") or ""
-            if nav2_map:
-                nav_updates["map_path"] = str(Path(nav2_map).expanduser().resolve())
-            nav2_profile = getattr(args, "nav2_profile", "") or ""
-            if nav2_profile:
-                nav_updates["nav2_profile"] = str(nav2_profile).strip()
-            if getattr(args, "nav2_rviz", False):
-                nav_updates["use_rviz"] = True
-            elif getattr(args, "headless", False):
-                nav_updates["use_rviz"] = False
-            nav_cfg = dataclasses.replace(nav_cfg, **nav_updates)
-            nav2_proc = Nav2HostProcess(
-                nav_cfg,
-                robot_stem=profile.key,
-                setup_bash=resolve_ros2_setup(getattr(args, "ros2_setup", "") or ""),
-            )
-
         if want_ros2:
             ros2_dt = time.perf_counter() - t_ros2
 
@@ -743,6 +755,8 @@ def run_session(profile: RobotProfile, args: Any) -> None:
         elif chassis is not None:
             log.stage("Chassis", "ready")
             log.detail("chassis", chassis.summary)
+        if nav2_proc is not None:
+            nav2_proc.wait_started()
 
         max_steps = None
         dt = float(model.options.timestep)

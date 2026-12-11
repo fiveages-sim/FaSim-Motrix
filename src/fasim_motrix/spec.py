@@ -66,4 +66,10 @@ class RobotSpec:
     mimic_spring_stiffness: float = 5.0e4
     mimic_spring_damping: float = 1.0e3
     convert_mimic: bool = True
+    gripper_max_kp: float | None = 8000.0
+    gripper_max_kv: float | None = 150.0
+    gripper_contact_stiffness: float | None = 25000.0
+    gripper_contact_damping: float | None = 300.0
+    gripper_max_friction: float | None = 0.65
+    gripper_contact_priority: int = 1
     prepare: PrepareOptions = field(default_factory=PrepareOptions)
