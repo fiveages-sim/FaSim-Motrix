@@ -15,7 +15,7 @@ from typing import Any, Callable
 import numpy as np
 
 from fasim_motrix import log
-from fasim_motrix.scene_query import MotrixSceneQuery, normalize_prim_path
+from fasim_motrix.scene_query import MotrixSceneQuery, normalize_prim_path, quat_normalize_xyzw
 
 
 def default_scene_socket_path(domain_id: int | None = None) -> Path:
@@ -128,6 +128,8 @@ class SceneBridgeServer:
                     }
                 elif op == "randomize_local_xyz":
                     result_box["res"] = self._apply_randomize_local_xyz(payload)
+                elif op == "set_body_poses":
+                    result_box["res"] = self._apply_set_body_poses(payload, step_fn)
                 else:
                     result_box["res"] = {"ok": False, "error": f"unknown action {op!r}"}
             except Exception as exc:
@@ -175,6 +177,73 @@ class SceneBridgeServer:
             "after": [nx, ny, nz],
         }
 
+    def _apply_set_body_poses(
+        self, payload: dict[str, Any], step_fn: Callable[[], None]
+    ) -> dict[str, Any]:
+        bodies = payload.get("bodies")
+        if not isinstance(bodies, list) or not bodies:
+            raise ValueError("set_body_poses requires a non-empty 'bodies' list")
+        zero_velocity = bool(payload.get("zero_velocity", True))
+        settle_s = max(0.0, float(payload.get("settle_seconds", 0.1)))
+
+        resolved: list[tuple[Any, np.ndarray, np.ndarray | None]] = []
+        with self.data_lock:
+            for idx, entry in enumerate(bodies):
+                if not isinstance(entry, dict):
+                    raise ValueError(f"bodies[{idx}] must be an object, got {type(entry).__name__}")
+                prim = normalize_prim_path(str(entry.get("prim") or ""))
+                if not prim:
+                    raise ValueError(f"bodies[{idx}] requires 'prim'")
+                pos_raw = entry.get("position")
+                if not isinstance(pos_raw, (list, tuple)) or len(pos_raw) != 3:
+                    raise ValueError(f"bodies[{idx}].position must have length 3, got {pos_raw!r}")
+                pos = np.array([float(pos_raw[0]), float(pos_raw[1]), float(pos_raw[2])], dtype=np.float32)
+
+                rot: np.ndarray | None = None
+                ori_raw = entry.get("orientation")
+                if ori_raw is not None:
+                    if not isinstance(ori_raw, (list, tuple)) or len(ori_raw) != 4:
+                        raise ValueError(
+                            f"bodies[{idx}].orientation must have length 4 (xyzw), got {ori_raw!r}"
+                        )
+                    qn = quat_normalize_xyzw(
+                        (float(ori_raw[0]), float(ori_raw[1]), float(ori_raw[2]), float(ori_raw[3]))
+                    )
+                    rot = np.array(qn, dtype=np.float32)
+
+                link_name = self.query._find_link_ancestor(prim)
+                if link_name is None or link_name != prim:
+                    raise RuntimeError(
+                        f"set_body_poses requires a dynamic link prim, got {prim!r}"
+                    )
+                link = self.model.get_link(link_name)
+                fb = getattr(link.body, "floatingbase", None)
+                if fb is None:
+                    raise RuntimeError(f"set_body_poses: body for {prim!r} has no floatingbase")
+                resolved.append((fb, pos, rot))
+
+            zero_vec = np.zeros(3, dtype=np.float32)
+            for fb, pos, rot in resolved:
+                fb.set_translation(self.data, pos)
+                if rot is not None:
+                    fb.set_rotation(self.data, rot)
+                if zero_velocity:
+                    fb.set_global_linear_velocity(self.data, zero_vec)
+                    fb.set_local_angular_velocity(self.data, zero_vec)
+                    fb.set_global_angular_velocity(self.data, zero_vec)
+            self.model.forward_kinematic(self.data)
+
+        n_steps = int(settle_s / self._dt) if settle_s > 0.0 else 0
+        for _ in range(n_steps):
+            step_fn()
+
+        return {
+            "ok": True,
+            "updated": len(resolved),
+            "sim_time": float(self._sim_time_fn()),
+            "settle_steps": n_steps,
+        }
+
     def _enqueue_and_wait(
         self, op: str, payload: dict[str, Any], *, timeout: float = 10.0
     ) -> dict[str, Any]:
@@ -211,6 +280,47 @@ class SceneBridgeServer:
                     float(quat[3]),
                 ],
             }
+        if op == "get_poses":
+            raw_prims = req.get("prims")
+            if raw_prims is not None:
+                if not isinstance(raw_prims, list):
+                    raise ValueError("get_poses 'prims' must be a list of strings")
+                targets = [normalize_prim_path(str(p)) for p in raw_prims if str(p or "").strip()]
+            else:
+                prefix = normalize_prim_path(str(req.get("prefix") or "/World")) or "/World"
+                limit = int(req.get("limit", 200))
+                links = self.query.list_prims(prefix, limit=limit).get("links", [])
+                prefix_slash = prefix.rstrip("/") + "/"
+                targets = [
+                    lnk
+                    for lnk in links
+                    if lnk == prefix or lnk.startswith(prefix_slash)
+                ]
+
+            poses: dict[str, dict[str, Any]] = {}
+            with self.data_lock:
+                for prim in targets:
+                    pos, quat = self.query.get_entity_pose_world(self.data, prim)
+                    linear_speed = 0.0
+                    link_name = self.query._find_link_ancestor(prim)
+                    if link_name == prim and link_name in self.query._links:
+                        fb = getattr(self.query._links[link_name].body, "floatingbase", None)
+                        if fb is not None:
+                            vel = np.asarray(
+                                fb.get_global_linear_velocity(self.data), dtype=np.float64
+                            ).reshape(-1)
+                            linear_speed = float(np.linalg.norm(vel))
+                    poses[prim] = {
+                        "position": [float(pos[0]), float(pos[1]), float(pos[2])],
+                        "orientation": [
+                            float(quat[0]),
+                            float(quat[1]),
+                            float(quat[2]),
+                            float(quat[3]),
+                        ],
+                        "linear_speed": linear_speed,
+                    }
+            return {"ok": True, "poses": poses}
         if op == "get_relative_pose":
             parent = str(req.get("parent") or "")
             tip = str(req.get("tip") or "")
@@ -252,6 +362,9 @@ class SceneBridgeServer:
         if op == "randomize_local_xyz":
             timeout = float(req.get("timeout", 8.0))
             return self._enqueue_and_wait("randomize_local_xyz", req, timeout=timeout)
+        if op == "set_body_poses":
+            timeout = float(req.get("timeout", 15.0))
+            return self._enqueue_and_wait("set_body_poses", req, timeout=timeout)
         return {"ok": False, "error": f"unknown op {op!r}"}
 
     def _accept_loop(self) -> None:

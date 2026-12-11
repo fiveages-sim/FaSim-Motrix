@@ -204,12 +204,39 @@ class MotrixSceneQuery:
         return pose
 
     def get_prim_relative_pose(
-        self, data: Any, parent_prim: str, tip_prim: str
+        self,
+        data: Any,
+        parent_prim: str,
+        tip_prim: str,
+        *,
+        live: bool = False,
     ) -> tuple[Vec3, QuatXyzw]:
-        """Return ``tip_prim`` pose expressed in ``parent_prim`` frame."""
-        parent_xyz, parent_xyzw = self.get_entity_pose_world(data, parent_prim)
-        tip_xyz, tip_xyzw = self.get_entity_pose_world(data, tip_prim)
-        return relative_pose_xyzw(parent_xyz, parent_xyzw, tip_xyz, tip_xyzw)
+        """Return ``tip_prim`` pose expressed in ``parent_prim`` frame.
+
+        Defaults to authored USD default transforms (invariant to live gripper
+        opening/closing); pass ``live=True`` to resolve from live ``SceneData``.
+        """
+        parent = normalize_prim_path(parent_prim)
+        tip = normalize_prim_path(tip_prim)
+        if not parent or not tip:
+            raise ValueError("parent_prim and tip_prim must be non-empty")
+        if live:
+            parent_xyz, parent_xyzw = self.get_entity_pose_world(data, parent)
+            tip_xyz, tip_xyzw = self.get_entity_pose_world(data, tip)
+            return relative_pose_xyzw(parent_xyz, parent_xyzw, tip_xyz, tip_xyzw)
+
+        key = (parent, tip)
+        cached = self._rel_xform_cache.get(key)
+        if cached is not None:
+            return cached
+        parent_p = self._require_prim(parent)
+        tip_p = self._require_prim(tip)
+        mat_parent = self._xform_cache.GetLocalToWorldTransform(parent_p).RemoveScaleShear()
+        mat_tip = self._xform_cache.GetLocalToWorldTransform(tip_p).RemoveScaleShear()
+        mat_rel = mat_tip * mat_parent.GetInverse()
+        rel = _matrix4d_to_pose_xyzw(mat_rel)
+        self._rel_xform_cache[key] = rel
+        return rel
 
     def get_prim_local_xform(
         self, prim_path: str

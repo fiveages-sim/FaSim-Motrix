@@ -29,6 +29,7 @@ from fasim_motrix.collisions import (
     cache_coacd_convex_decompositions,
     simplify_small_convex_decomposition,
     apply_usd_collision_groups,
+    fix_physx_contact_offsets,
     fix_unsupported_mesh_collisions,
     fix_zero_erp_contacts,
     hide_wheel_collision_geoms,
@@ -435,6 +436,7 @@ def build_model(
     stage = Usd.Stage.Open(str(usd_path))
     apply_usd_collision_groups(world, stage)
     fix_zero_erp_contacts(world)
+    fix_physx_contact_offsets(world, stage)
     apply_physx_convex_limits(world, stage)
     if spec.prepare.disable_near_clip and not world.visual.disable_near_clip:
         # Same knob as MJCF <visual><global _disable_near_clip="true"/>.

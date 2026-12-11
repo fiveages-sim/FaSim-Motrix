@@ -81,6 +81,12 @@ def test_motrix_scene_query_dynamic_child_xforms() -> None:
     assert rel_p == pytest.approx(h2_p0, abs=1e-4)
     assert math.sqrt(sum(v * v for v in rel_q)) == pytest.approx(1.0, abs=1e-5)
 
+    rel_p_live, rel_q_live = query.get_prim_relative_pose(
+        data, "/PlasticCrate", "/PlasticCrate/handle_02", live=True
+    )
+    assert rel_p_live == pytest.approx(h2_p0, abs=1e-4)
+    assert math.sqrt(sum(v * v for v in rel_q_live)) == pytest.approx(1.0, abs=1e-5)
+
     tr_local, _ = query.get_prim_local_xform("/PlasticCrate/handle_02")
     assert tr_local is not None
 
@@ -174,6 +180,44 @@ def test_scene_bridge_unix_socket_rpc_and_actions(tmp_path: Path) -> None:
             {"op": "randomize_local_xyz", "prim": "/PlasticCrate", "xyz_offset": [0.05, 0.05, 0.0]},
         )
         assert rand_res["ok"] is True
+
+        poses_by_prim = _unix_rpc(sock_path, {"op": "get_poses", "prims": ["/PlasticCrate"]})
+        assert poses_by_prim["ok"] is True
+        assert "/PlasticCrate" in poses_by_prim["poses"]
+        assert len(poses_by_prim["poses"]["/PlasticCrate"]["position"]) == 3
+        assert poses_by_prim["poses"]["/PlasticCrate"]["linear_speed"] >= 0.0
+
+        poses_by_prefix = _unix_rpc(sock_path, {"op": "get_poses", "prefix": "/PlasticCrate"})
+        assert poses_by_prefix["ok"] is True
+        assert "/PlasticCrate" in poses_by_prefix["poses"]
+
+        s = math.sin(math.pi / 4.0)
+        c = math.cos(math.pi / 4.0)
+        set_res = _unix_rpc(
+            sock_path,
+            {
+                "op": "set_body_poses",
+                "bodies": [
+                    {
+                        "prim": "/PlasticCrate",
+                        "position": [2.25, -1.5, 0.75],
+                        "orientation": [0.0, 0.0, s, c],
+                    }
+                ],
+                "zero_velocity": True,
+                "settle_seconds": 0.02,
+            },
+        )
+        assert set_res["ok"] is True
+        assert set_res["updated"] == 1
+        assert set_res["settle_steps"] == 4
+
+        moved = _unix_rpc(sock_path, {"op": "get_poses", "prims": ["/PlasticCrate"]})
+        assert moved["ok"] is True
+        entry = moved["poses"]["/PlasticCrate"]
+        assert entry["position"][0] == pytest.approx(2.25, abs=1e-3)
+        assert entry["position"][1] == pytest.approx(-1.5, abs=1e-3)
+        assert entry["orientation"] == pytest.approx([0.0, 0.0, s, c], abs=1e-3)
 
         reset_res = _unix_rpc(sock_path, {"op": "reset", "settle_seconds": 0.02})
         assert reset_res["ok"] is True

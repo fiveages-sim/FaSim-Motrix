@@ -12,6 +12,7 @@ from fasim_motrix.collisions import (
     apply_physx_convex_limits,
     apply_usd_collision_groups,
     cache_coacd_convex_decompositions,
+    fix_physx_contact_offsets,
     fix_unsupported_mesh_collisions,
     fix_zero_erp_contacts,
     suppress_degenerate_collision_meshes,
@@ -597,3 +598,103 @@ def test_suppress_degenerate_preserves_static_walls_and_thin_valid_hulls(tmp_pat
     crate_geoms = {g.name: g for g in world.hierarchy.bodies[0].link.geoms}
     assert int(crate_geoms["/World/Crate/BaseFootRim"].collision_mask.collide_group) != 0
     assert int(crate_geoms["/World/Crate/BossShard"].collision_mask.collide_group) == 0
+
+
+def test_fix_physx_contact_offsets_clears_inflation_and_preserves_rest_offset(tmp_path: Path):
+    import motrixsim as mx
+    import motrixsim.msd as msd
+    import numpy as np
+    from pxr import Usd
+
+    path = _write_usda(
+        tmp_path,
+        "contact_offsets.usda",
+        """
+    def Cube "WallNeg" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1.0
+        double3 xformOp:translate = (-0.0041, 0, 0)
+        float3 xformOp:scale = (0.0035, 0.2, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        bool physics:collisionEnabled = 1
+        custom float physxCollision:contactOffset = 0.001
+    }
+    def Cube "WallPos" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1.0
+        double3 xformOp:translate = (0.00315, 0, 0)
+        float3 xformOp:scale = (0.0016, 0.2, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        bool physics:collisionEnabled = 1
+        custom float physxCollision:contactOffset = 0.001
+    }
+    def Cube "ExplicitRest" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1.0
+        double3 xformOp:translate = (2.0, 0, 0)
+        float3 xformOp:scale = (0.1, 0.1, 0.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        bool physics:collisionEnabled = 1
+        custom float physxCollision:contactOffset = 0.005
+        custom float physxCollision:restOffset = 0.002
+    }
+    def Cube "DefaultGeom" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1.0
+        double3 xformOp:translate = (4.0, 0, 0)
+        float3 xformOp:scale = (0.1, 0.1, 0.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        bool physics:collisionEnabled = 1
+    }
+    def Xform "Hook" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 1.0
+        def Cube "Body" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1.0
+            float3 xformOp:scale = (0.00375, 0.065, 0.014)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+            bool physics:collisionEnabled = 1
+        }
+    }
+""",
+    )
+    stage = Usd.Stage.Open(str(path))
+    world = msd.from_file(str(path))
+    geoms = {g.name: g for g in world.hierarchy.geoms}
+    assert float(geoms["/World/WallNeg"].margin) == pytest.approx(0.001, abs=1e-6)
+    assert float(geoms["/World/WallNeg"].gap) == pytest.approx(0.0, abs=1e-9)
+    assert float(geoms["/World/ExplicitRest"].margin) == pytest.approx(0.005, abs=1e-6)
+    default_margin = float(geoms["/World/DefaultGeom"].margin)
+
+    fixed = fix_physx_contact_offsets(world, stage)
+    assert fixed == 3
+    assert float(geoms["/World/WallNeg"].margin) == pytest.approx(0.0, abs=1e-9)
+    assert float(geoms["/World/WallNeg"].gap) == pytest.approx(0.0, abs=1e-9)
+    assert float(geoms["/World/WallPos"].margin) == pytest.approx(0.0, abs=1e-9)
+    assert float(geoms["/World/ExplicitRest"].margin) == pytest.approx(0.002, abs=1e-6)
+    assert float(geoms["/World/ExplicitRest"].gap) == pytest.approx(0.0, abs=1e-9)
+    assert float(geoms["/World/DefaultGeom"].margin) == pytest.approx(default_margin, abs=1e-9)
+
+    model = world.build()
+    model.reports.contact_forces = True
+    model.options.timestep = 0.005
+    data = mx.SceneData(model)
+    for _ in range(50):
+        mx.step(model, data)
+    hook_z = float(model.get_link("/World/Hook").get_pose(data)[2])
+    hook_f = np.asarray(model.get_link_net_contact_forces(data)[model.get_link("/World/Hook").index])
+    assert hook_z < -0.02
+    assert float(np.linalg.norm(hook_f[:3])) == pytest.approx(0.0, abs=1e-4)

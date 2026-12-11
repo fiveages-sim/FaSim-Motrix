@@ -934,6 +934,69 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
     return fixed
 
 
+def fix_physx_contact_offsets(world, stage) -> int:
+    """Clear speculative surface inflation caused by PhysX ``contactOffset``.
+
+    ``usd2msd`` maps ``physxCollision:contactOffset`` onto ``geom.margin`` while
+    leaving ``geom.gap = 0``. In Motrix/MuJoCo that shifts the hard contact
+    surface outward by ``margin`` instead of treating ``contactOffset`` as a
+    speculative broadphase band around ``physxCollision:restOffset`` (default 0).
+    Restore ``geom.margin`` to the authored non-negative ``restOffset`` when
+    ``gap == 0`` so precision clearances (e.g. handle recesses) remain accurate.
+    """
+    from fasim_motrix.joints import iter_links
+
+    rest_offsets: dict[str, float] = {}
+    for prim in stage.Traverse():
+        if not prim.IsActive():
+            continue
+        co_attr = prim.GetAttribute("physxCollision:contactOffset")
+        if not co_attr or not co_attr.HasAuthoredValue():
+            continue
+        try:
+            if float(co_attr.Get()) <= 0.0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        rest_offset = 0.0
+        ro_attr = prim.GetAttribute("physxCollision:restOffset")
+        if ro_attr and ro_attr.HasAuthoredValue():
+            try:
+                rest_offset = max(0.0, float(ro_attr.Get()))
+            except (TypeError, ValueError):
+                rest_offset = 0.0
+        rest_offsets[str(prim.GetPath())] = rest_offset
+
+    if not rest_offsets:
+        return 0
+
+    fixed = 0
+
+    def _patch_geom(geom) -> None:
+        nonlocal fixed
+        name = str(geom.name or "")
+        if name not in rest_offsets or float(geom.gap) != 0.0:
+            return
+        target = rest_offsets[name]
+        if abs(float(geom.margin) - target) > 1e-9:
+            geom.margin = target
+            geom.gap = 0.0
+            fixed += 1
+
+    for geom in world.hierarchy.geoms or []:
+        _patch_geom(geom)
+    for body in world.hierarchy.bodies:
+        for link in iter_links(body.link):
+            for geom in link.geoms or []:
+                _patch_geom(geom)
+    if fixed:
+        log.detail(
+            "collision",
+            f"PhysX contactOffset inflation cleared on {fixed} geom(s)",
+        )
+    return fixed
+
+
 def simplify_small_convex_decomposition(stage, max_extent: float) -> int:
     """Use single convex hull for tiny ACD meshes.
 
