@@ -28,7 +28,7 @@ variant_choices:
   ROS: [none, enable, fiveages]
   Robot: [none, robot]
   Sensor: [none, sensors]
-pip_cameras: [head_camera, head_camera_front, head_camera_l, head_camera_r]
+pip_cameras: [head_camera, head_camera_fl, head_camera_fr, head_camera_l, head_camera_r]
 physics_hz: 200
 ros2:
   robot: fiveages_wce3
