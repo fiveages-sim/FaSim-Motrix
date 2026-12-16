@@ -104,6 +104,32 @@ def mark_wheel_collisions_as_guide(stage) -> int:
     return fixed
 
 
+def suppress_redundant_visual_collisions(stage) -> int:
+    """Stop wheel and caster visual meshes from colliding beside their real colliders.
+
+    A drive wheel authors both a cylinder collider and the visible tire mesh.
+    Motrix turns every mesh on a rigid body into a collider, so the tire and the
+    cylinder both touch the floor and the base chatters.
+    """
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    disabled = 0
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if not prim.IsValid() or not prim.IsA(UsdGeom.Gprim):
+            continue
+        path = str(prim.GetPath()).lower()
+        if "/visuals/" not in path:
+            continue
+        if "wheel" not in path and "caster" not in path:
+            continue
+        UsdPhysics.CollisionAPI.Apply(prim)
+        UsdPhysics.CollisionAPI(prim).CreateCollisionEnabledAttr().Set(False)
+        disabled += 1
+    if disabled:
+        log.detail("collision", f"visual wheel/caster meshes non-colliding: {disabled}")
+    return disabled
+
+
 def suppress_fixed_joint_collisions(stage) -> int:
     """Disable collision shapes on all but one body per fixed-joint component.
 
@@ -818,31 +844,45 @@ def apply_physx_convex_limits(world, stage) -> int:
     """
     values = []
     has_acd = False
+    unhinted_acd = False
     for prim in stage.Traverse():
         if not prim.IsActive():
             continue
         approx = prim.GetAttribute("physics:approximation")
-        if approx and str(approx.Get()) == "convexDecomposition":
+        is_acd = bool(approx and str(approx.Get()) == "convexDecomposition")
+        if is_acd:
             has_acd = True
         attr = prim.GetAttribute("physxConvexDecompositionCollision:maxConvexHulls")
-        if not attr:
-            continue
-        try:
-            value = int(attr.Get())
-        except Exception:
-            continue
-        if value > 0:
-            values.append(value)
+        hinted = False
+        if attr:
+            try:
+                value = int(attr.Get())
+            except Exception:
+                value = 0
+            if value > 0:
+                values.append(value)
+                hinted = True
+        if is_acd and not hinted:
+            unhinted_acd = True
     if not values and not has_acd:
         return 0
-    max_hulls = max(values) if values else 24
+    # PhysX hints are per mesh. Motrix has one scene-wide CoACD budget, so a
+    # small finger hint (dex1 authors 3) must not fill the holes in an
+    # unhinted rack plate.
+    authored = max(values) if values else 0
+    if values and unhinted_acd:
+        # Rack plates are remapped from SDF and carry no hull hint. A 30 cm
+        # plate with tube holes needs more pieces than a finger mesh's hint of 3.
+        max_hulls = max(authored, 64)
+    else:
+        max_hulls = authored or 24
     runtime_cap = max(64, max_hulls * 2)
     try:
         opt = world.simulate_option
         coacd = opt.coacd_strategy
         coacd.merge = True
         coacd.max_convex_hull = max_hulls
-        if not values:
+        if not values or (values and unhinted_acd):
             coacd.threshold = 0.08
         opt.coacd_strategy = coacd
         opt.runtime_max_convex_hulls_per_mesh = runtime_cap
@@ -862,6 +902,278 @@ def apply_physx_convex_limits(world, stage) -> int:
             f"threshold=0.08 cap={runtime_cap}",
         )
     return len(values)
+
+
+def _plate_holes_xy(points, face_counts, face_indices, *, resolution: int = 160):
+    """Return hole centers and radii in the plate's local XY plane."""
+    import numpy as np
+
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    counts = np.asarray(face_counts, dtype=np.int32)
+    indices = np.asarray(face_indices, dtype=np.int32)
+    if len(pts) < 4 or len(counts) == 0:
+        return []
+    z_top = float(pts[:, 2].max())
+    x0, x1 = float(pts[:, 0].min()), float(pts[:, 0].max())
+    y0, y1 = float(pts[:, 1].min()), float(pts[:, 1].max())
+    if x1 - x0 < 1e-4 or y1 - y0 < 1e-4:
+        return []
+    grid = np.zeros((resolution, resolution), dtype=np.uint8)
+    offset = 0
+    for count in counts:
+        face = indices[offset : offset + int(count)]
+        offset += int(count)
+        if len(face) < 3:
+            continue
+        poly = pts[face]
+        if float(poly[:, 2].mean()) < z_top - 0.002:
+            continue
+        ix0 = max(0, int((float(poly[:, 0].min()) - x0) / (x1 - x0) * (resolution - 1)))
+        ix1 = min(resolution - 1, int((float(poly[:, 0].max()) - x0) / (x1 - x0) * (resolution - 1)) + 1)
+        iy0 = max(0, int((float(poly[:, 1].min()) - y0) / (y1 - y0) * (resolution - 1)))
+        iy1 = min(resolution - 1, int((float(poly[:, 1].max()) - y0) / (y1 - y0) * (resolution - 1)) + 1)
+        grid[iy0 : iy1 + 1, ix0 : ix1 + 1] = 1
+    empty = grid == 0
+    visited = np.zeros_like(empty, dtype=bool)
+    holes = []
+    for y in range(resolution):
+        for x in range(resolution):
+            if not empty[y, x] or visited[y, x]:
+                continue
+            stack = [(y, x)]
+            visited[y, x] = True
+            cells = []
+            touches_border = False
+            while stack:
+                cy, cx = stack.pop()
+                cells.append((cy, cx))
+                if cy == 0 or cx == 0 or cy == resolution - 1 or cx == resolution - 1:
+                    touches_border = True
+                for ny, nx in ((cy + 1, cx), (cy - 1, cx), (cy, cx + 1), (cy, cx - 1)):
+                    if (
+                        0 <= ny < resolution
+                        and 0 <= nx < resolution
+                        and empty[ny, nx]
+                        and not visited[ny, nx]
+                    ):
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+            if touches_border or len(cells) < 6:
+                continue
+            xs = [x0 + c[1] / (resolution - 1) * (x1 - x0) for c in cells]
+            ys = [y0 + c[0] / (resolution - 1) * (y1 - y0) for c in cells]
+            span_x = max(xs) - min(xs)
+            span_y = max(ys) - min(ys)
+            radius = 0.5 * min(span_x, span_y)
+            if radius < 0.004 or radius > 0.02:
+                continue
+            holes.append((float(sum(xs) / len(xs)), float(sum(ys) / len(ys)), float(radius)))
+    return holes
+
+
+def open_rack_plate_holes(stage, plate_name: str = "UpperPlate") -> int:
+    """Replace a rack plate's filled convex collision with boxes around the holes.
+
+    Motrix cooks ``convexDecomposition`` into convex pieces, and a convex piece
+    cannot represent a 16 mm tube hole. ``approximation = none`` is also cooked
+    as one convex collider, so it fills the hole too. The upper plate is the
+    piece the tube passes through. Box colliders leave that hole open and still
+    collide with the tube's convex hull. The authored mesh stays as the visual.
+    """
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    opened = 0
+    for prim in list(Usd.PrimRange(stage.GetPseudoRoot())):
+        if not prim.IsValid() or prim.GetName() != plate_name or not prim.IsA(UsdGeom.Mesh):
+            continue
+        named = False
+        cursor = prim
+        while cursor and cursor.IsValid() and not cursor.IsPseudoRoot():
+            if cursor.GetName().startswith("test_tube_rack"):
+                named = True
+                break
+            cursor = cursor.GetParent()
+        if not named:
+            continue
+        mesh = UsdGeom.Mesh(prim)
+        points = mesh.GetPointsAttr().Get()
+        counts = mesh.GetFaceVertexCountsAttr().Get()
+        indices = mesh.GetFaceVertexIndicesAttr().Get()
+        if not points or not counts or not indices:
+            continue
+        holes = _plate_holes_xy(points, counts, indices)
+        if len(holes) < 2:
+            continue
+        import numpy as np
+
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        xmin, ymin, zmin = pts.min(axis=0)
+        xmax, ymax, zmax = pts.max(axis=0)
+        radius = max(float(np.median([h[2] for h in holes])) + 0.002, 0.010)
+        cy = float(np.median([h[1] for h in holes]))
+        holes = sorted(holes, key=lambda h: h[0])
+        zc = float((zmin + zmax) * 0.5)
+        zh = float(max(zmax - zmin, 0.004))
+        boxes: list[tuple[float, float, float, float, float, float]] = []
+        rail_y0 = float(ymin)
+        rail_y1 = cy - radius
+        rail_y2 = cy + radius
+        rail_y3 = float(ymax)
+        if rail_y1 - rail_y0 > 0.001:
+            boxes.append((float(xmin), rail_y0, float(xmax), rail_y1, zc, zh))
+        if rail_y3 - rail_y2 > 0.001:
+            boxes.append((float(xmin), rail_y2, float(xmax), rail_y3, zc, zh))
+        edges = [float(xmin)]
+        for hx, _hy, _hr in holes:
+            edges.append(hx - radius)
+            edges.append(hx + radius)
+        edges.append(float(xmax))
+        for i in range(0, len(edges) - 1, 2):
+            x0, x1 = edges[i], edges[i + 1]
+            if x1 - x0 > 0.001:
+                boxes.append((x0, cy - radius, x1, cy + radius, zc, zh))
+        if not boxes:
+            continue
+        UsdPhysics.CollisionAPI.Apply(prim)
+        UsdPhysics.CollisionAPI(prim).CreateCollisionEnabledAttr().Set(False)
+        # Boxes are in the plate's local space, so they stay children of the plate.
+        parent = str(prim.GetPath())
+        for i, (x0, y0, x1, y1, z_center, z_height) in enumerate(boxes):
+            cube = UsdGeom.Cube.Define(stage, f"{parent}/colliders/box_{i}")
+            cube.GetSizeAttr().Set(1.0)
+            xf = UsdGeom.Xformable(cube)
+            xf.AddTranslateOp().Set(Gf.Vec3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, z_center))
+            xf.AddScaleOp().Set(Gf.Vec3f(x1 - x0, y1 - y0, z_height))
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            UsdGeom.Imageable(cube).CreatePurposeAttr().Set(UsdGeom.Tokens.guide)
+        opened += 1
+        log.detail(
+            "collision",
+            f"open {len(holes)} hole(s) on {prim.GetPath()} "
+            f"with {len(boxes)} box collider(s), radius={radius:.3f} m",
+        )
+    return opened
+
+
+def seal_tabletop_seam(stage) -> int:
+    """Join coplanar tabletop faces that meet on an unshared seam.
+
+    The lab table top is split into two faces on one plane. Their shared
+    boundary does not use the same vertices, so every camera flickers a black
+    line along that crack. One quad at the same corners has no internal seam.
+    """
+    from pxr import Gf, UsdGeom, Vt
+
+    sealed = 0
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Mesh) or prim.GetName() != "Tabletop":
+            continue
+        mesh = UsdGeom.Mesh(prim)
+        points = mesh.GetPointsAttr().Get()
+        counts = list(mesh.GetFaceVertexCountsAttr().Get() or [])
+        indices = list(mesh.GetFaceVertexIndicesAttr().Get() or [])
+        if not points or not counts or sum(counts) != len(indices):
+            continue
+        zmax = max(float(p[2]) for p in points)
+        spans: list[tuple[int, int]] = []
+        cursor = 0
+        top_faces: list[int] = []
+        for face_index, count in enumerate(counts):
+            spans.append((cursor, cursor + count))
+            ids = indices[cursor : cursor + count]
+            cursor += count
+            if count >= 3 and all(abs(float(points[i][2]) - zmax) <= 1e-4 for i in ids):
+                top_faces.append(face_index)
+        if len(top_faces) < 2:
+            continue
+        xs: list[float] = []
+        ys: list[float] = []
+        for face_index in top_faces:
+            start, stop = spans[face_index]
+            for point_index in indices[start:stop]:
+                xs.append(float(points[point_index][0]))
+                ys.append(float(points[point_index][1]))
+        corners = (
+            (min(xs), min(ys)),
+            (max(xs), min(ys)),
+            (max(xs), max(ys)),
+            (min(xs), max(ys)),
+        )
+        corner_ids: list[int] = []
+        for x, y in corners:
+            best_index = None
+            best_distance = 1e-8
+            for point_index, point in enumerate(points):
+                if abs(float(point[2]) - zmax) > 1e-4:
+                    continue
+                distance = (float(point[0]) - x) ** 2 + (float(point[1]) - y) ** 2
+                if distance <= best_distance:
+                    best_index = point_index
+                    best_distance = distance
+            if best_index is None:
+                break
+            corner_ids.append(best_index)
+        if len(corner_ids) != 4 or len(set(corner_ids)) != 4:
+            continue
+        normals_attr = mesh.GetNormalsAttr()
+        normals = normals_attr.Get()
+        # A normals array parallel to faceVertexIndices is per corner, even
+        # when the interpolation token was not authored as faceVarying.
+        rewrite_normals = normals is not None and len(normals) == len(indices)
+        sample_z = float(normals[spans[top_faces[0]][0]][2]) if rewrite_normals else 1.0
+        if sample_z < 0.0:
+            corner_ids = [corner_ids[0], corner_ids[3], corner_ids[2], corner_ids[1]]
+        drop = set(top_faces)
+        new_counts: list[int] = []
+        new_indices: list[int] = []
+        new_normals: list = []
+        for face_index, count in enumerate(counts):
+            start, stop = spans[face_index]
+            if face_index in drop:
+                continue
+            new_counts.append(count)
+            new_indices.extend(indices[start:stop])
+            if rewrite_normals:
+                new_normals.extend(normals[start:stop])
+        new_counts.append(4)
+        new_indices.extend(corner_ids)
+        mesh.GetFaceVertexCountsAttr().Set(Vt.IntArray(new_counts))
+        mesh.GetFaceVertexIndicesAttr().Set(Vt.IntArray(new_indices))
+        if rewrite_normals:
+            up = Gf.Vec3f(0.0, 0.0, -1.0 if sample_z < 0.0 else 1.0)
+            new_normals.extend([up, up, up, up])
+            normals_attr.Set(Vt.Vec3fArray(new_normals))
+        primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar("st")
+        if primvar and primvar.GetIndices() is not None and list(primvar.GetIndices()) == indices:
+            primvar.SetIndices(Vt.IntArray(new_indices))
+        sealed += 1
+        log.detail(
+            "visual",
+            f"tabletop seam closed on {prim.GetPath()} ({len(top_faces)} faces -> 1 quad)",
+        )
+    return sealed
+
+
+def settle_named_rigid_bodies(stage, prefixes: tuple[str, ...] = ("test_tube_rack",)) -> int:
+    """Make named free rigid bodies kinematic so they stay where they were authored.
+
+    The Sinopec racks are dynamic 0.28 kg bodies. After the SDF plates are
+    rewritten for Motrix they rattle on the table. The tube task needs them
+    to stay put. The tube itself is not included.
+    """
+    from pxr import Usd, UsdPhysics
+
+    names: list[str] = []
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if not prim.IsValid() or not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            continue
+        if not any(prim.GetName().startswith(prefix) for prefix in prefixes):
+            continue
+        UsdPhysics.RigidBodyAPI(prim).CreateKinematicEnabledAttr(True)
+        names.append(prim.GetName())
+    if names:
+        log.detail("collision", "kinematic " + ", ".join(names))
+    return len(names)
 
 
 def _default_impedance_contact_model(msd):

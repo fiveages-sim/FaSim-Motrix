@@ -31,18 +31,24 @@ from fasim_motrix.collisions import (
     apply_usd_collision_groups,
     fix_physx_contact_offsets,
     fix_unsupported_mesh_collisions,
+    open_rack_plate_holes,
+    seal_tabletop_seam,
+    settle_named_rigid_bodies,
     fix_zero_erp_contacts,
     hide_wheel_collision_geoms,
     mark_wheel_collisions_as_guide,
     suppress_degenerate_collision_meshes,
     suppress_fixed_joint_collisions,
+    suppress_redundant_visual_collisions,
     suppress_link_collisions,
     tune_gripper_finger_contacts,
 )
 from fasim_motrix.ground import (
     add_collision_only_ground,
     fix_isaac_grid_ground,
+    replace_bounding_box_floor,
     scene_needs_infinite_ground,
+    steady_idle_chassis,
 )
 from fasim_motrix.joints import (
     apply_mimic_equalities,
@@ -54,7 +60,10 @@ from fasim_motrix.materials import (
     ensure_material_binding_api,
     fix_physics_only_material_bindings,
     bake_material_input_connections,
+    apply_preview_surface_transparency,
+    clamp_shader_colors,
     convert_gltf_materials,
+    reduce_shadow_acne,
     explode_instances,
     normalize_omnipbr_shader_ids,
     normalize_omnisurface_shaders,
@@ -68,7 +77,7 @@ from fasim_motrix.sensors import attach_actuator_force_sensors, attach_usd_camer
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 68
+_PREPARE_CACHE_VERSION = 69
 
 
 def _prepared_cache_root() -> Path | None:
@@ -254,6 +263,7 @@ def prepare_usd(
     )
     omnipbr = normalize_omnipbr_shader_ids(flat) if options.normalize_omnipbr_ids else 0
     omnisurface = normalize_omnisurface_shaders(flat)
+    clamped_colors = clamp_shader_colors(flat)
     omniue4 = normalize_omniue4_shaders(flat)
     scaled_lights = normalize_scaled_lights(flat)
     wheel_pad = apply_wheel_collision_pad(flat, options.wheel_collision_pad)
@@ -287,6 +297,10 @@ def prepare_usd(
     wheel_guide = (
         mark_wheel_collisions_as_guide(flat) if options.hide_wheel_collision_visuals else 0
     )
+    settled = settle_named_rigid_bodies(flat)
+    opened_holes = open_rack_plate_holes(flat)
+    sealed_top = seal_tabletop_seam(flat)
+    visual_collisions = suppress_redundant_visual_collisions(flat)
     ground = (
         fix_isaac_grid_ground(flat)
         if options.fix_isaac_grid
@@ -311,6 +325,8 @@ def prepare_usd(
         f"fixed_collision={fixed_collisions} link_collision={link_collisions} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
         f"fail={cloud['failed']}) wheel_pad={wheel_pad} tiny_acd={tiny_acd} colliders={colliders} wheel_guide={wheel_guide} "
+        f"clamped_colors={clamped_colors} settled={settled} holes={opened_holes} "
+        f"sealed_top={sealed_top} visual_collisions={visual_collisions} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
         f"emission={ground['emission_disabled']}, lights={ground['lights_fixed']}) -> {out}",
     )
@@ -453,8 +469,14 @@ def build_model(
         # scene cameras do not swallow robot meshes.
         world.visual.disable_near_clip = True
         log.detail("visual", "disable_near_clip=True (avoid close-up mesh clipping)")
-    if scene_needs_infinite_ground(usd_path, stage=stage):
+    plane = scene_needs_infinite_ground(usd_path, stage=stage)
+    if plane:
         add_collision_only_ground(world, z=0.0)
+    replace_bounding_box_floor(world, plane_already_added=plane)
+    reduce_shadow_acne(world)
+    apply_preview_surface_transparency(world, stage)
+    if spec.wheel_velocity_joints:
+        steady_idle_chassis(world)
     if spec.prepare.hide_wheel_collision_visuals:
         hide_wheel_collision_geoms(world)
     cache_coacd_convex_decompositions(world, stage=stage)

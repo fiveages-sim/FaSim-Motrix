@@ -70,6 +70,28 @@ def _resolve_render_quality(args: Any) -> str:
     return raw
 
 
+def _render_settings(quality_name: str):
+    """Quality preset with screen-space GI off.
+
+    ``quality()`` turns on 2-ray screen-space GI, which smears objects onto
+    the lab table. Order-independent transparency stays on so glass composites.
+    The performance preset is left as Motrix ships it.
+    """
+    import motrixsim as mx
+
+    if quality_name == "performance":
+        return mx.render.RenderSettings.performance()
+    quality = mx.render.RenderSettings.quality()
+    return mx.render.RenderSettings(
+        quality.simplify_render_mesh,
+        quality.enable_shadow,
+        quality.enable_ssao,
+        quality.enable_oit,
+        quality.share_lights_between_envs,
+        False,
+    )
+
+
 def _resolve_render_fps(args: Any) -> float:
     """Resolve target RenderApp display FPS from CLI ``--render-fps`` or env var."""
     fps = float(getattr(args, "render_fps", 0.0) or 0.0)
@@ -631,6 +653,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
 
     mcm = mapping = buffers = companions = None
     chassis = None
+    sim_services = None
     nav2_proc: Nav2HostProcess | None = None
     scene_bridge: SceneBridgeServer | None = None
     prestarted_chassis: ChassisHostHandle | None = None
@@ -730,6 +753,16 @@ def run_session(profile: RobotProfile, args: Any) -> None:
 
         if want_ros2:
             ros2_dt = time.perf_counter() - t_ros2
+            from fasim_motrix.sim_services import SimServices
+
+            sim_services = SimServices(usd_path)
+            try:
+                sim_services.start()
+                sim_services.update(model, data)
+            except Exception as exc:
+                log.detail("sim", f"entity services skipped: {exc}")
+                sim_services.close()
+                sim_services = None
 
         if mcm is not None:
             mapped_n = ros2_summary.get("mapped_joints", len(mapping or {}))
@@ -803,6 +836,8 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 sim_t_box[0] += dt
                 _control_step(sim_t_box[0])
                 model.step(data)
+                if sim_services is not None:
+                    sim_services.update(model, data)
 
         want_scene_socket = (not bool(getattr(args, "no_scene_socket", False))) and (
             want_ros2 or bool(getattr(args, "scene_socket", ""))
@@ -919,11 +954,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             render_quality = _resolve_render_quality(args)
             render_fps = _resolve_render_fps(args)
             with mx.render.RenderApp(render_log_level, blueprint=blueprint) as render:
-                render_settings = (
-                    mx.render.RenderSettings.performance()
-                    if render_quality == "performance"
-                    else mx.render.RenderSettings.quality()
-                )
+                render_settings = _render_settings(render_quality)
                 render.launch(model, render_settings=render_settings)
                 cam_ok = apply_isaac_camera(render, usd_path)
                 if use_pip and initial_pips:
@@ -1060,6 +1091,11 @@ def run_session(profile: RobotProfile, args: Any) -> None:
         except (KeyboardInterrupt, mx.render.RenderClosedError):
             pass
     finally:
+        if sim_services is not None:
+            try:
+                sim_services.close()
+            except Exception as exc:
+                print(f"sim services: stop failed: {exc}")
         if scene_bridge is not None:
             try:
                 scene_bridge.close()
