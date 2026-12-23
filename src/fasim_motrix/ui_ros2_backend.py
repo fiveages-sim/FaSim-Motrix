@@ -16,6 +16,7 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -177,15 +178,21 @@ class Ros2ControlBackend:
         from ros2_robot_interface import ROS2RobotInterface, ROS2RobotInterfaceConfig
 
         ns = (namespace or "").strip().strip("/")
+        # Newer ros2_robot_interface accepts sync_controller_params /
+        # connect_ready_timeout; older pins (e.g. feature/uv) do not.
+        config_kwargs: dict[str, Any] = {
+            "node_name": node_name,
+            "namespace": ns,
+            "topic_prefix": ns,
+            "gripper_enabled": bool(gripper_enabled),
+            "joint_state_timeout": 3.0,
+            "nav_enabled": False,
+            "sync_controller_params": False,
+            "connect_ready_timeout": 0.05,
+        }
+        known = {f.name for f in fields(ROS2RobotInterfaceConfig)}
         config = ROS2RobotInterfaceConfig(
-            node_name=node_name,
-            namespace=ns,
-            topic_prefix=ns,
-            gripper_enabled=bool(gripper_enabled),
-            joint_state_timeout=3.0,
-            nav_enabled=False,
-            sync_controller_params=False,
-            connect_ready_timeout=0.05,
+            **{k: v for k, v in config_kwargs.items() if k in known}
         )
         iface = ROS2RobotInterface(config)
         iface.connect()

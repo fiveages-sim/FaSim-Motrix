@@ -20,6 +20,7 @@ from fasim_motrix.paths import default_fasim_root, discover_envs
 from fasim_motrix.pipeline import load_prepared
 from fasim_motrix.pose import wrap_revolute_dof_pos
 from fasim_motrix.profile import RobotProfile
+from fasim_motrix.sdg_record import SdgRecorder
 from fasim_motrix.ros2 import (
     apply_commands_from_buffers,
     resolve_ros2_setup,
@@ -480,9 +481,11 @@ def run_session(profile: RobotProfile, args: Any) -> None:
 
     mcm = mapping = buffers = companions = None
     chassis = None
+    sim_services = None
     prestarted_chassis: ChassisHostHandle | None = None
     ros2_panel = None
     gizmo_panel = None
+    sdg_recorder = None
     try:
         if want_chassis:
             # Boot host ROS process (rclpy startup ~0.6s) while USD/model/CM initialize.
@@ -589,6 +592,17 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             prestarted_chassis = None
         if want_ros2:
             ros2_dt = time.perf_counter() - t_ros2
+            from fasim_motrix.sim_services import SimServices
+
+            sim_services = SimServices(usd_path)
+            try:
+                sim_services.start()
+                sim_services.remember_initial(data, model)
+                sim_services.update(model, data)
+            except Exception as exc:
+                log.detail("sim", f"entity services skipped: {exc}")
+                sim_services.close()
+                sim_services = None
 
         if mcm is not None:
             mapped_n = ros2_summary.get("mapped_joints", len(mapping or {}))
@@ -642,13 +656,26 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             if chassis is not None:
                 chassis.apply_and_publish(sim_t)
 
+        def _publish_sim_pose() -> None:
+            if sim_services is not None:
+                sim_services.apply_pending(model, data)
+                sim_services.update(model, data)
+
+        def _paused() -> bool:
+            return sim_services is not None and bool(sim_services.paused)
+
         if getattr(args, "headless", False):
             _startup_summary()
             step = 0
             sim_t = dt
             while max_steps is None or step < max_steps:
+                if _paused():
+                    _publish_sim_pose()
+                    time.sleep(dt)
+                    continue
                 _control_step(sim_t)
                 model.step(data)
+                _publish_sim_pose()
                 sim_t += dt
                 step += 1
             if getattr(args, "grip", None) is not None or want_ros2:
@@ -736,7 +763,18 @@ def run_session(profile: RobotProfile, args: Any) -> None:
             t_render0 = time.perf_counter()
             render_log_level = "warn" if log.is_debug() else "error"
             with mx.render.RenderApp(render_log_level, blueprint=blueprint) as render:
-                render_settings = mx.render.RenderSettings.quality()
+                quality = mx.render.RenderSettings.quality()
+                # quality() turns on 2-ray screen-space GI. On this table that
+                # smears the racks into a black mark; the shadow bias above
+                # keeps the real ceiling-light shadows.
+                render_settings = mx.render.RenderSettings(
+                    quality.simplify_render_mesh,
+                    quality.enable_shadow,
+                    quality.enable_ssao,
+                    quality.enable_oit,
+                    quality.share_lights_between_envs,
+                    False,
+                )
                 render.launch(model, render_settings=render_settings)
                 cam_ok = apply_isaac_camera(render, usd_path)
                 if use_pip and initial_pips:
@@ -780,6 +818,9 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     if missing:
                         log.debug("gizmos", "no link for " + ", ".join(sorted(missing)))
                 _startup_summary(render_startup_dt)
+                sdg_recorder = SdgRecorder(camera_indices)
+                sdg_recorder.bind_scene(sim_services, model, data)
+                sdg_recorder.start()
                 # Decouple physics from render like Isaac: many phys steps per
                 # display frame so wall physics Hz can track authored dt (e.g. 200).
                 render_fps = 60.0
@@ -812,6 +853,10 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     phys_t0 = render_t0
                     ctrl_t0 = time.perf_counter()
                     frame_steps = 0
+                    if _paused():
+                        _publish_sim_pose()
+                        sdg_recorder.poll(render, model, data, step, sim_t)
+                        phys_remain = 0.0
                     while phys_remain >= dt and (
                         max_steps is None or step < max_steps
                     ):
@@ -820,7 +865,11 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                         frame_steps += 1
                         _control_step(sim_t)
                         model.step(data)
+                        _publish_sim_pose()
                         phys_remain -= dt
+                        if sdg_recorder.should_sample(step):
+                            render.sync(data)
+                            sdg_recorder.poll(render, model, data, step, sim_t)
                     ctrl_dt = time.perf_counter() - ctrl_t0
                     poll_dt = 0.0
                     if ros2_panel is not None:
@@ -832,6 +881,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     sync_t0 = time.perf_counter()
                     render.sync(data)
                     sync_dt = time.perf_counter() - sync_t0
+                    sdg_recorder.poll(render, model, data, step, sim_t)
                     if pip_panel is not None:
                         pip_panel.poll()
                     if stats_panel is not None:
@@ -881,6 +931,16 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 ros2_panel.close()
             except Exception as exc:
                 print(f"ros2-ui: stop failed: {exc}")
+        if sdg_recorder is not None:
+            try:
+                sdg_recorder.close()
+            except Exception as exc:
+                print(f"sdg: stop failed: {exc}")
+        if sim_services is not None:
+            try:
+                sim_services.close()
+            except Exception as exc:
+                print(f"sim services: stop failed: {exc}")
         if chassis is not None:
             try:
                 chassis.close()

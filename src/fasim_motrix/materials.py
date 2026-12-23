@@ -457,6 +457,134 @@ def explode_instances(stage) -> int:
     return total
 
 
+def apply_preview_surface_transparency(world, stage) -> int:
+    """Restore UsdPreviewSurface opacity that the importer drops.
+
+    A glass shader with ``opacity`` 0.18 arrives as an opaque white material,
+    so the test tube looks like solid plastic. Blend mode plus transmission
+    lets light through the authored glass, privacy film, and partition panes.
+    """
+    import motrixsim.msd as msd
+    from pxr import UsdShade
+
+    authored: dict[str, tuple[float, float]] = {}
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdShade.Shader):
+            continue
+        if prim.GetAttribute("info:id").Get() != "UsdPreviewSurface":
+            continue
+        opacity = prim.GetAttribute("inputs:opacity").Get()
+        if opacity is None or float(opacity) >= 0.98:
+            continue
+        ior = prim.GetAttribute("inputs:ior").Get()
+        authored[str(prim.GetPath())] = (
+            float(opacity),
+            float(ior) if ior is not None else 1.5,
+        )
+    if not authored:
+        return 0
+    restored = 0
+    for name, material in world.assets.materials.items():
+        key = name[2:] if name.startswith(".#") else name
+        if key not in authored:
+            continue
+        opacity, ior = authored[key]
+        color = [float(channel) for channel in material.color]
+        if len(color) < 4:
+            color.extend([1.0] * (4 - len(color)))
+        color[3] = opacity
+        material.color = color
+        material.alpha_mode = msd.AlphaMode.blend()
+        material.transmission = max(0.0, min(1.0, 1.0 - opacity))
+        material.ior = max(1.0, min(2.5, ior))
+        restored += 1
+    if restored:
+        from fasim_motrix import log
+
+        log.detail("visual", f"transparent preview surfaces: {restored}")
+    return restored
+
+
+def reduce_shadow_acne(world) -> int:
+    """Keep ceiling lights from drawing black streaks on the table.
+
+    The lab table top ripples by about 1.5 mm, and the imported rect lights
+    cast shadows with no depth or normal bias into a 1024 map that covers the
+    whole room. That self-shadows the tabletop. Screen-space GI is also on
+    with only two rays and a 25 cm thickness, which smears the racks onto
+    the wood.
+    """
+    from fasim_motrix import log
+
+    tuned = 0
+    for light in list(getattr(world.hierarchy, "lights", None) or []):
+        if not light.cast_shadows:
+            continue
+        changed = False
+        if light.shadow_depth_bias is None:
+            light.shadow_depth_bias = 0.005
+            changed = True
+        if light.shadow_normal_bias is None:
+            light.shadow_normal_bias = 1.0
+            changed = True
+        if changed:
+            tuned += 1
+    visual = world.visual
+    if int(visual.dir_shadow_size) < 2048:
+        visual.dir_shadow_size = 2048
+    ssgi = visual.ssgi
+    ssgi_was_on = bool(ssgi.active)
+    if ssgi_was_on:
+        ssgi.active = False
+        visual.ssgi = ssgi
+    if tuned or ssgi_was_on:
+        extra = ", screen-space GI off" if ssgi_was_on else ""
+        log.detail(
+            "visual",
+            f"shadow bias 5 mm on {tuned} light(s), "
+            f"shadow map {int(visual.dir_shadow_size)}{extra}",
+        )
+    return tuned
+
+
+def clamp_shader_colors(stage) -> int:
+    """Clamp authored shader colors into 0..1.
+
+    usd2msd converts linear RGB to sRGB and rejects any component outside
+    that range. The Sinopec room bakes extra brightness into
+    ``/World/room/lab_room`` LED ``emissiveColor`` (about 1.96, 1.92, 1.80),
+    which becomes the color Motrix panics on. Intensity inputs stay as authored.
+    """
+    from pxr import Gf, Usd, UsdShade
+
+    fixed = 0
+    for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+        if not prim.IsA(UsdShade.Shader):
+            continue
+        shader = UsdShade.Shader(prim)
+        for inp in shader.GetInputs():
+            name = inp.GetBaseName()
+            if "color" not in name.lower() and "tint" not in name.lower():
+                continue
+            value = inp.Get()
+            if value is None or isinstance(value, (str, bytes)):
+                continue
+            try:
+                nums = [float(x) for x in value]
+            except (TypeError, ValueError):
+                continue
+            if len(nums) < 3:
+                continue
+            clamped = [min(1.0, max(0.0, n)) for n in nums[:3]]
+            if all(abs(a - b) <= 1e-6 for a, b in zip(clamped, nums[:3])):
+                continue
+            inp.Set(Gf.Vec3f(*clamped))
+            fixed += 1
+    if fixed:
+        print(f"material: clamped {fixed} shader color(s) to 0..1")
+    return fixed
+
+
 def restore_collision_enabled(flat, source) -> int:
     """Restore ``physics:collisionEnabled`` overrides lost by flatten.
 

@@ -30,28 +30,39 @@ from fasim_motrix.collisions import (
     simplify_small_convex_decomposition,
     apply_usd_collision_groups,
     fix_unsupported_mesh_collisions,
+    open_rack_plate_holes,
+    seal_tabletop_seam,
+    settle_named_rigid_bodies,
     fix_zero_erp_contacts,
+    tune_gripper_finger_contacts,
     hide_wheel_collision_geoms,
     mark_wheel_collisions_as_guide,
     suppress_degenerate_collision_meshes,
+    suppress_redundant_visual_collisions,
     suppress_fixed_joint_collisions,
     suppress_link_collisions,
 )
 from fasim_motrix.ground import (
     add_collision_only_ground,
     fix_isaac_grid_ground,
+    replace_bounding_box_floor,
     scene_needs_infinite_ground,
+    steady_idle_chassis,
 )
 from fasim_motrix.joints import (
     apply_mimic_equalities,
     apply_wheel_collision_pad,
+    normalize_gripper_actuators,
     remount_non_rigid_joint_bodies,
 )
 from fasim_motrix.materials import (
     ensure_material_binding_api,
     fix_physics_only_material_bindings,
     bake_material_input_connections,
+    apply_preview_surface_transparency,
+    clamp_shader_colors,
     convert_gltf_materials,
+    reduce_shadow_acne,
     explode_instances,
     normalize_omnipbr_shader_ids,
     normalize_omnisurface_shaders,
@@ -63,7 +74,7 @@ from fasim_motrix.sensors import attach_usd_cameras
 from fasim_motrix.spec import PrepareOptions, RobotSpec
 
 # Bump when prepare_usd's output changes so stale caches are ignored.
-_PREPARE_CACHE_VERSION = 66
+_PREPARE_CACHE_VERSION = 70
 
 
 def _prepared_cache_root() -> Path | None:
@@ -249,6 +260,7 @@ def prepare_usd(
     )
     omnipbr = normalize_omnipbr_shader_ids(flat) if options.normalize_omnipbr_ids else 0
     omnisurface = normalize_omnisurface_shaders(flat)
+    clamped_colors = clamp_shader_colors(flat)
     wheel_pad = apply_wheel_collision_pad(flat, options.wheel_collision_pad)
     # Keep authored collision shapes, but make the kinematic table's 0.01 scale
     # explicit in its descendant geometry so box/convexDecomposition lands in
@@ -270,6 +282,10 @@ def prepare_usd(
         if options.fix_mesh_collisions
         else 0
     )
+    settled = settle_named_rigid_bodies(flat)
+    opened_holes = open_rack_plate_holes(flat)
+    sealed_top = seal_tabletop_seam(flat)
+    visual_collisions = suppress_redundant_visual_collisions(flat)
     tiny_acd = simplify_small_convex_decomposition(
         flat, options.simplify_small_convex_decomposition
     )
@@ -298,10 +314,13 @@ def prepare_usd(
         "prepare",
         f"remount={remounted} uninstance={uninstanced} "
         f"gltf->preview={converted} baked_material_inputs={baked_inputs} omnipbr_id={omnipbr} "
-        f"omnisurface={omnisurface} fixed_materials={fixed_materials} "
+        f"omnisurface={omnisurface} clamped_colors={clamped_colors} "
+        f"fixed_materials={fixed_materials} "
         f"baked_mesh_scales={baked_mesh_scales} baked_link_scales={baked_link_scales} "
         f"baked_kinematic_scale={baked_kinematic_scale} baked_collisions={baked_collisions} "
         f"fixed_collision={fixed_collisions} link_collision={link_collisions} "
+        f"settled={settled} opened_holes={opened_holes} sealed_top={sealed_top} "
+        f"visual_collisions={visual_collisions} "
         f"cloud(mount={cloud['mounted']}, https={cloud['https_rewritten']}, "
         f"fail={cloud['failed']}) wheel_pad={wheel_pad} tiny_acd={tiny_acd} colliders={colliders} wheel_guide={wheel_guide} "
         f"ground(plane={ground['planes_disabled']}, uv={ground['uv_retiled']}, "
@@ -431,7 +450,11 @@ def build_model(
 
     stage = Usd.Stage.Open(str(usd_path))
     apply_usd_collision_groups(world, stage)
+    from fasim_motrix.sdg_scene import promote_named_bodies_to_mocap
+
+    promote_named_bodies_to_mocap(world)
     fix_zero_erp_contacts(world)
+    tune_gripper_finger_contacts(world)
     apply_physx_convex_limits(world, stage)
     if spec.prepare.disable_near_clip and not world.visual.disable_near_clip:
         # Same knob as MJCF <visual><global _disable_near_clip="true"/>.
@@ -439,8 +462,14 @@ def build_model(
         # scene cameras do not swallow robot meshes.
         world.visual.disable_near_clip = True
         log.detail("visual", "disable_near_clip=True (avoid close-up mesh clipping)")
-    if scene_needs_infinite_ground(usd_path, stage=stage):
+    plane = scene_needs_infinite_ground(usd_path, stage=stage)
+    if plane:
         add_collision_only_ground(world, z=0.0)
+    replace_bounding_box_floor(world, plane_already_added=plane)
+    reduce_shadow_acne(world)
+    apply_preview_surface_transparency(world, stage)
+    if spec.wheel_velocity_joints:
+        steady_idle_chassis(world)
     if spec.prepare.hide_wheel_collision_visuals:
         hide_wheel_collision_geoms(world)
     cache_coacd_convex_decompositions(world, stage=stage)
@@ -457,6 +486,7 @@ def build_model(
     n_mimic = 0
     if do_mimic:
         n_mimic = apply_mimic_equalities(world, usd_path, spec=spec, stage=stage)
+    normalize_gripper_actuators(world)
     if timings is not None:
         timings["scene"] = (
             timings.get("scene", 0.0) + time.perf_counter() - scene_t0

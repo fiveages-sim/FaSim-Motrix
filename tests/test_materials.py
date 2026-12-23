@@ -9,11 +9,42 @@ from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
 from fasim_motrix.assets import _mdl_texture_deps, dep_to_cache_url
 from fasim_motrix.materials import (
+    apply_preview_surface_transparency,
+    clamp_shader_colors,
     convert_gltf_materials,
     ensure_material_binding_api,
     fix_physics_only_material_bindings,
     normalize_omnisurface_shaders,
+    reduce_shadow_acne,
 )
+
+
+def test_clamp_shader_colors(tmp_path: Path) -> None:
+    path = _write_stage(
+        tmp_path,
+        """
+        def Material "LED"
+        {
+            def Shader "Principled_BSDF"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:emissiveColor = (1.96, 1.92, 1.8)
+                float inputs:emissive_intensity = 5000
+                token inputs:sourceColorSpace = "srgb"
+            }
+        }
+        """,
+    )
+    stage = Usd.Stage.Open(str(path))
+    assert clamp_shader_colors(stage) == 1
+    color = stage.GetPrimAtPath("/Looks/LED/Principled_BSDF").GetAttribute(
+        "inputs:emissiveColor"
+    ).Get()
+    assert [float(c) for c in color] == [1.0, 1.0, 1.0]
+    intensity = stage.GetPrimAtPath("/Looks/LED/Principled_BSDF").GetAttribute(
+        "inputs:emissive_intensity"
+    ).Get()
+    assert float(intensity) == 5000.0
 
 
 def _write_stage(tmp_path: Path, body: str) -> Path:
@@ -306,3 +337,66 @@ def test_ensure_material_binding_api_adds_missing_schema_and_is_idempotent() -> 
     assert mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
     assert phys_mesh.GetPrim().HasAPI(UsdShade.MaterialBindingAPI)
     assert ensure_material_binding_api(stage) == 0
+
+
+def test_apply_preview_surface_transparency_restores_glass_opacity(tmp_path: Path) -> None:
+    import motrixsim.msd as msd
+
+    path = tmp_path / "glass.usda"
+    stage = Usd.Stage.CreateNew(str(path))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/World")
+    stage.SetDefaultPrim(stage.GetPrimAtPath("/World"))
+
+    def _preview(path: str, color: tuple[float, float, float], opacity: float) -> None:
+        material = UsdShade.Material.Define(stage, path)
+        shader = UsdShade.Shader.Define(stage, f"{path}/Principled_BSDF")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(color)
+        shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(opacity)
+        shader.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.47)
+        shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+
+    _preview("/World/Glass", (0.96, 0.99, 1.0), 0.18)
+    _preview("/World/Paint", (0.2, 0.2, 0.2), 1.0)
+    mesh = UsdGeom.Mesh.Define(stage, "/World/GlassBody")
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim())
+    UsdShade.MaterialBindingAPI(mesh.GetPrim()).Bind(
+        UsdShade.Material(stage.GetPrimAtPath("/World/Glass"))
+    )
+    mesh.CreateFaceVertexCountsAttr([4])
+    mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    mesh.CreatePointsAttr(
+        [(-0.01, -0.01, 0), (0.01, -0.01, 0), (0.01, 0.01, 0), (-0.01, 0.01, 0)]
+    )
+    stage.GetRootLayer().Save()
+    world = msd.from_file(str(path))
+    assert apply_preview_surface_transparency(world, stage) == 1
+    glass = world.assets.materials[".#/World/Glass/Principled_BSDF"]
+    assert glass.alpha_mode.variant == "blend"
+    assert glass.color[3] == pytest.approx(0.18)
+    assert glass.transmission == pytest.approx(0.82)
+    assert glass.ior == pytest.approx(1.47)
+    paint = world.assets.materials[".#/World/Paint/Principled_BSDF"]
+    assert paint.alpha_mode.variant == "opaque"
+
+
+def test_reduce_shadow_acne_biases_unbiased_lights_and_disables_ssgi() -> None:
+    import motrixsim.msd as msd
+
+    world = msd.World()
+    light = msd.Light()
+    light.cast_shadows = True
+    world.hierarchy.lights = [light]
+    ssgi = world.visual.ssgi
+    ssgi.active = True
+    world.visual.ssgi = ssgi
+
+    assert reduce_shadow_acne(world) == 1
+    assert world.hierarchy.lights[0].shadow_depth_bias == pytest.approx(0.005)
+    assert world.hierarchy.lights[0].shadow_normal_bias == pytest.approx(1.0)
+    assert int(world.visual.dir_shadow_size) >= 2048
+    assert world.visual.ssgi.active is False
+    assert reduce_shadow_acne(world) == 0

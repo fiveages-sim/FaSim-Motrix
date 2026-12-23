@@ -9,6 +9,8 @@ from pathlib import Path
 from fasim_motrix.paths import default_fasim_root, discover_envs
 from fasim_motrix.profile import RobotProfile
 from fasim_motrix.registry import list_robots, load_profile
+from fasim_motrix.sdg_pack import pack_command
+from fasim_motrix.sdg_record import capture_command
 from fasim_motrix.session import run_session
 
 
@@ -58,8 +60,11 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
     parser.add_argument(
         "--env",
         choices=sorted(envs) if envs else None,
-        default=default_env,
-        help="Env scene under the profile env_dir",
+        default=None,
+        help=(
+            "Env scene under the profile env_dir"
+            + (f" (default {default_env})" if default_env else "")
+        ),
     )
     parser.add_argument(
         "--robot-only",
@@ -183,10 +188,13 @@ def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
         print(
-            "usage: fasim-motrix {list,run} ...\n"
+            "usage: fasim-motrix {list,run,capture,pack,auto} ...\n"
             "  fasim-motrix list\n"
             "  fasim-motrix run --robot cr5 --env fiveages\n"
             "  fasim-motrix run --robot galbot_golf --seconds 2\n"
+            "  fasim-motrix capture start --robot unitree_g1d --task sinopec_test_tube\n"
+            "  fasim-motrix pack ~/fasim_data/unitree_g1d/sinopec_test_tube/motrix_accept/raw/run_NNN\n"
+            "  fasim-motrix auto --rounds 10 --batch motrix_auto\n"
         )
         return
     cmd = argv[0]
@@ -196,7 +204,18 @@ def main(argv: list[str] | None = None) -> None:
     if cmd == "run":
         cmd_run(argv[1:])
         return
-    raise SystemExit(f"unknown command {cmd!r} (expected list|run)")
+    if cmd == "capture":
+        capture_command(argv[1:])
+        return
+    if cmd == "pack":
+        pack_command(argv[1:])
+        return
+    if cmd == "auto":
+        from fasim_motrix.sdg_auto import auto_command
+
+        auto_command(argv[1:])
+        return
+    raise SystemExit(f"unknown command {cmd!r} (expected list|run|capture|pack|auto)")
 
 
 if __name__ == "__main__":

@@ -134,6 +134,42 @@ def fix_isaac_grid_ground(stage) -> dict[str, int]:
     return stats
 
 
+def _active_floor_supports_robots(stage) -> bool:
+    """True when a large collider already forms the floor at z=0.
+
+    The Sinopec room has both an Isaac ground plane and a lab-floor box whose
+    top is z=0. Adding a second infinite plane puts every wheel on two
+    surfaces, and the base chatters away from the table.
+    """
+    from pxr import Usd, UsdGeom
+
+    cache = UsdGeom.BBoxCache(
+        Usd.TimeCode.Default(),
+        [UsdGeom.Tokens.default_, UsdGeom.Tokens.render],
+    )
+    for prim in stage.Traverse():
+        if not prim.IsActive() or not prim.IsA(UsdGeom.Mesh):
+            continue
+        enabled = prim.GetAttribute("physics:collisionEnabled")
+        if not enabled or not enabled.HasAuthoredValue() or not bool(enabled.Get()):
+            continue
+        try:
+            box = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+        except Exception:
+            continue
+        if box.IsEmpty():
+            continue
+        lo, hi = box.GetMin(), box.GetMax()
+        if (
+            float(hi[0] - lo[0]) > 2.0
+            and float(hi[1] - lo[1]) > 2.0
+            and float(lo[2]) < 0.0
+            and abs(float(hi[2])) < 0.02
+        ):
+            return True
+    return False
+
+
 def scene_needs_infinite_ground(usd_path: Path, *, stage=None) -> bool:
     """True when the stage carries Isaac Grid ground that we remapped."""
     from pxr import Usd
@@ -141,6 +177,8 @@ def scene_needs_infinite_ground(usd_path: Path, *, stage=None) -> bool:
     if stage is None:
         stage = Usd.Stage.Open(str(usd_path))
     if stage is None:
+        return False
+    if _active_floor_supports_robots(stage):
         return False
     for prim in Usd.PrimRange(stage.GetPseudoRoot()):
         path = str(prim.GetPath())
@@ -157,3 +195,88 @@ def add_collision_only_ground(world, *, z: float = 0.0) -> None:
     visual.group = 3
     ground.visual = visual
     log.detail("ground", f"infinite collision plane at z={z:g} (visual group=3)")
+
+
+def steady_idle_chassis(world) -> int:
+    """Stop a wheeled base from walking while its drive command is zero.
+
+    Locked drive wheels still creep in yaw on the caster spheres, about half
+    a degree per minute, so after a few minutes the robot no longer faces the
+    table. A little free-joint friction and higher slide friction on the
+    wheel and caster contacts hold that creep without pinning a real drive
+    command.
+    """
+    from fasim_motrix.joints import iter_links
+
+    held = 0
+    for body in world.hierarchy.bodies:
+        if body.free is None:
+            continue
+        tuned = 0
+        for link in iter_links(body.link):
+            for geom in link.geoms or []:
+                name = (geom.name or "").lower()
+                if "visual" in name:
+                    continue
+                if "caster" not in name and not name.endswith("/cylinder"):
+                    continue
+                friction = list(geom.physics_material.friction)
+                if not friction or float(friction[0]) >= 3.0:
+                    if friction:
+                        tuned += 1
+                    continue
+                friction[0] = 3.0
+                geom.physics_material.friction = friction
+                tuned += 1
+        if tuned == 0:
+            continue
+        body.free.friction_loss = max(float(body.free.friction_loss), 2.0)
+        held += 1
+        log.detail(
+            "chassis",
+            f"idle hold on {body.link.name}: friction_loss=2, "
+            f"slide friction 3 on {tuned} contact(s)",
+        )
+    return held
+
+
+def replace_bounding_box_floor(world, *, plane_already_added: bool = False) -> int:
+    """Use one infinite plane instead of a lab floor cooked as a bounding box.
+
+    The Sinopec floor is an axis-aligned box whose top is exactly z=0, and
+    ``boundingCube`` cooks it into a triangle mesh. Locked drive wheels slide
+    across that mesh (a steady drift away from the table) and stay put on a
+    plane. The mesh collider is disabled so the wheels are not pinched between
+    two surfaces.
+    """
+    import motrixsim.msd as msd
+
+    from fasim_motrix.joints import iter_links
+
+    disabled = 0
+
+    def walk(geoms) -> None:
+        nonlocal disabled
+        for geom in geoms or []:
+            name = geom.name or ""
+            if not name.endswith("/Floor"):
+                continue
+            cook = getattr(geom.collision_cooking, "name", str(geom.collision_cooking))
+            if "Bounding" not in str(cook):
+                continue
+            geom.collision_mask = msd.CollisionMask.non_collidable()
+            disabled += 1
+
+    walk(getattr(world.hierarchy, "geoms", None))
+    for body in world.hierarchy.bodies:
+        for link in iter_links(body.link):
+            walk(link.geoms)
+    if not disabled:
+        return 0
+    if not plane_already_added:
+        add_collision_only_ground(world, z=0.0)
+    log.detail(
+        "ground",
+        f"bounding-box floor disabled ({disabled}); locked wheels rest on the plane",
+    )
+    return disabled

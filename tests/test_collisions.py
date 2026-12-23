@@ -10,11 +10,15 @@ from fasim_motrix.collisions import (
     _quickhull_decimate_part,
     add_world_bounding_box_colliders,
     apply_physx_convex_limits,
+    open_rack_plate_holes,
+    seal_tabletop_seam,
+    settle_named_rigid_bodies,
     apply_usd_collision_groups,
     cache_coacd_convex_decompositions,
     fix_unsupported_mesh_collisions,
     fix_zero_erp_contacts,
     suppress_degenerate_collision_meshes,
+    suppress_redundant_visual_collisions,
 )
 
 
@@ -204,6 +208,212 @@ def test_apply_physx_convex_limits_honors_hint_with_headroom(tmp_path: Path):
     assert world.simulate_option.coacd_strategy.merge is True
     assert world.simulate_option.coacd_strategy.max_convex_hull == 12
     assert world.simulate_option.runtime_max_convex_hulls_per_mesh == 64
+
+
+def test_apply_physx_convex_limits_does_not_let_finger_hint_fill_holes(tmp_path: Path):
+    import motrixsim.msd as msd
+    from pxr import Usd
+
+    path = _write_usda(
+        tmp_path,
+        "acd_mixed.usda",
+        """
+    def Mesh "finger" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysxConvexDecompositionCollisionAPI"]
+    )
+    {
+        uniform token physics:approximation = "convexDecomposition"
+        int physxConvexDecompositionCollision:maxConvexHulls = 3
+    }
+    def Mesh "UpperPlate" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+    )
+    {
+        uniform token physics:approximation = "convexDecomposition"
+    }
+""",
+    )
+    world = msd.World()
+    stage = Usd.Stage.Open(str(path))
+    assert apply_physx_convex_limits(world, stage) == 1
+    assert world.simulate_option.coacd_strategy.merge is True
+    assert world.simulate_option.coacd_strategy.max_convex_hull == 64
+    assert world.simulate_option.coacd_strategy.threshold == pytest.approx(0.08)
+
+
+def test_settle_named_rigid_bodies_fixes_racks_only(tmp_path: Path):
+    from pxr import Usd, UsdPhysics
+
+    path = _write_usda(
+        tmp_path,
+        "racks.usda",
+        """
+    def Xform "test_tube_rack" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+    }
+    def Xform "test_tube_rack_01" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+    }
+    def Xform "test_tube" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+    }
+""",
+    )
+    stage = Usd.Stage.Open(str(path))
+    assert settle_named_rigid_bodies(stage) == 2
+    assert UsdPhysics.RigidBodyAPI(stage.GetPrimAtPath("/World/test_tube_rack")).GetKinematicEnabledAttr().Get() is True
+    assert UsdPhysics.RigidBodyAPI(stage.GetPrimAtPath("/World/test_tube_rack_01")).GetKinematicEnabledAttr().Get() is True
+    tube = UsdPhysics.RigidBodyAPI(stage.GetPrimAtPath("/World/test_tube")).GetKinematicEnabledAttr()
+    assert not tube.HasAuthoredValue()
+
+
+def test_open_rack_plate_holes_replaces_filled_plate(tmp_path: Path):
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    def quad(x0, y0, x1, y1, z):
+        b = len(points)
+        points.extend([(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)])
+        counts.append(4)
+        indices.extend([b, b + 1, b + 2, b + 3])
+
+    points: list[tuple[float, float, float]] = []
+    counts: list[int] = []
+    indices: list[int] = []
+    # 20 cm plate with two separated holes along the center.
+    for x0, x1, y0, y1 in (
+        (-0.10, 0.10, -0.02, -0.008),
+        (-0.10, 0.10, 0.008, 0.02),
+        (-0.10, -0.048, -0.008, 0.008),
+        (-0.008, 0.008, -0.008, 0.008),
+        (0.048, 0.10, -0.008, 0.008),
+    ):
+        quad(x0, y0, x1, y1, 0.008)
+        quad(x0, y0, x1, y1, -0.008)
+    body = f"""
+    def Xform "test_tube_rack" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {{
+        def Mesh "UpperPlate" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+        )
+        {{
+            uniform token physics:approximation = "convexDecomposition"
+            int[] faceVertexCounts = [{", ".join(str(c) for c in counts)}]
+            int[] faceVertexIndices = [{", ".join(str(i) for i in indices)}]
+            point3f[] points = [{", ".join(f"({p[0]}, {p[1]}, {p[2]})" for p in points)}]
+        }}
+    }}
+"""
+    path = _write_usda(tmp_path, "plate.usda", body)
+    stage = Usd.Stage.Open(str(path))
+    assert open_rack_plate_holes(stage) == 1
+    plate = stage.GetPrimAtPath("/World/test_tube_rack/UpperPlate")
+    assert UsdPhysics.CollisionAPI(plate).GetCollisionEnabledAttr().Get() is False
+    cubes = [c for c in stage.Traverse() if c.IsA(UsdGeom.Cube)]
+    assert len(cubes) >= 3
+    assert all(UsdGeom.Imageable(c).GetPurposeAttr().Get() == UsdGeom.Tokens.guide for c in cubes)
+
+
+def test_scene_with_floor_does_not_add_a_second_ground(tmp_path: Path):
+    from pxr import Usd
+
+    from fasim_motrix.ground import scene_needs_infinite_ground
+
+    floor = _write_usda(
+        tmp_path,
+        "floor.usda",
+        """
+    def Mesh "Floor" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+    )
+    {
+        bool physics:collisionEnabled = true
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-3, -3, -0.04), (3, -3, -0.04), (3, 3, 0), (-3, 3, 0)]
+        float3[] extent = [(-3, -3, -0.04), (3, 3, 0)]
+    }
+    def Plane "CollisionPlane" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+    }
+""",
+    )
+    stage = Usd.Stage.Open(str(floor))
+    # The plane lives at /World/CollisionPlane, so rename the check by also
+    # covering a stage whose only ground is that plane.
+    assert scene_needs_infinite_ground(floor, stage=stage) is False
+
+    plane_only = _write_usda(
+        tmp_path,
+        "plane.usda",
+        """
+    def Xform "GroundPlane" {
+        def Plane "CollisionPlane" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+        }
+    }
+""",
+    )
+    assert scene_needs_infinite_ground(plane_only) is True
+
+
+def test_suppress_redundant_visual_collisions_keeps_the_cylinder(tmp_path: Path):
+    from pxr import Usd, UsdPhysics
+
+    path = tmp_path / "wheel.usda"
+    path.write_text(
+        """#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+def Xform "World"
+{
+    def Xform "Left_Wheel_Link"
+    {
+        def Xform "visuals"
+        {
+            def Mesh "tire"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            }
+        }
+        def Xform "collisions"
+        {
+            def Cylinder "cylinder" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                double radius = 0.08
+                double height = 0.03
+            }
+        }
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    stage = Usd.Stage.Open(str(path))
+    assert suppress_redundant_visual_collisions(stage) == 1
+    tire = stage.GetPrimAtPath("/World/Left_Wheel_Link/visuals/tire")
+    assert UsdPhysics.CollisionAPI(tire).GetCollisionEnabledAttr().Get() is False
+    cylinder = stage.GetPrimAtPath("/World/Left_Wheel_Link/collisions/cylinder")
+    enabled = UsdPhysics.CollisionAPI(cylinder).GetCollisionEnabledAttr()
+    assert not enabled.HasAuthoredValue() or enabled.Get() is not False
 
 
 def test_fix_zero_erp_contacts_prevents_table_sinking(tmp_path: Path):
@@ -471,3 +681,138 @@ def test_quickhull_decimate_and_suppress_degenerate_collision_meshes(tmp_path: P
     assert int(geoms["/World/Obj/Flat"].collision_mask.collide_group) == 0
     assert geoms["/World/Obj/Flat"].collision_cooking is None
     assert int(geoms["/World/Obj/Solid"].collision_mask.collide_group) != 0
+
+
+def test_seal_tabletop_seam_joins_coplanar_faces(tmp_path: Path):
+    from pxr import Usd, UsdGeom
+
+    path = _write_usda(
+        tmp_path,
+        "table.usda",
+        """
+    def Mesh "Tabletop"
+    {
+        int[] faceVertexCounts = [4, 4, 4]
+        int[] faceVertexIndices = [0, 1, 4, 5, 5, 4, 2, 3, 0, 1, 7, 6]
+        point3f[] points = [
+            (-0.6, -0.3, 0.015), (0.6, -0.3, 0.015), (0.6, 0.3, 0.015), (-0.6, 0.3, 0.015),
+            (0.6, -0.05, 0.015), (-0.6, -0.05, 0.015),
+            (-0.6, -0.3, 0), (0.6, -0.3, 0)
+        ]
+        normal3f[] normals = [
+            (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1),
+            (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1),
+            (0, -1, 0), (0, -1, 0), (0, -1, 0), (0, -1, 0)
+        ]
+        uniform token normals:interpolation = "faceVarying"
+    }
+    def Mesh "Shelf"
+    {
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [
+            (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+            (0, 0, 0), (1, 0, 0), (1, 0.4, 0), (0, 0.4, 0)
+        ]
+    }
+""",
+    )
+    stage = Usd.Stage.Open(str(path))
+    assert seal_tabletop_seam(stage) == 1
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/World/Tabletop"))
+    counts = list(mesh.GetFaceVertexCountsAttr().Get())
+    assert counts == [4, 4]
+    indices = list(mesh.GetFaceVertexIndicesAttr().Get())
+    # The vertical face stays. The two top faces become the outer corners.
+    assert indices[:4] == [0, 1, 7, 6]
+    assert indices[4:] == [0, 1, 2, 3]
+    assert len(mesh.GetNormalsAttr().Get()) == 8
+    shelf = UsdGeom.Mesh(stage.GetPrimAtPath("/World/Shelf"))
+    assert list(shelf.GetFaceVertexCountsAttr().Get()) == [4, 4]
+
+
+def test_steady_idle_chassis_holds_only_the_wheeled_base() -> None:
+    import motrixsim.msd as msd
+
+    from fasim_motrix.ground import steady_idle_chassis
+
+    world = msd.World()
+    wheel = msd.Geometry()
+    wheel.name = "/World/G1D/Left_Wheel_Link/collisions/cylinder"
+    wheel.physics_material.friction = [1.0, 0.005, 0.0001]
+    caster = msd.Geometry()
+    caster.name = "/World/G1D/fl_caster_wheel/collisions/sphere"
+    caster.physics_material.friction = [1.0, 0.005, 0.0001]
+    link = msd.Link()
+    link.name = "/World/G1D/base_link"
+    link.geoms = [wheel, caster]
+    body = msd.Body()
+    body.link = link
+    body.free = msd.FreeJoint()
+    chair = msd.Geometry()
+    chair.name = "/World/room/SpareChair_Wheel_0"
+    chair.physics_material.friction = [1.0, 0.005, 0.0001]
+    chair_link = msd.Link()
+    chair_link.name = "/World/room/SpareChair"
+    chair_link.geoms = [chair]
+    chair_body = msd.Body()
+    chair_body.link = chair_link
+    world.hierarchy.bodies = [body, chair_body]
+
+    assert steady_idle_chassis(world) == 1
+    stored = world.hierarchy.bodies
+    assert stored[0].free.friction_loss == pytest.approx(2.0)
+    frictions = [
+        list(geom.physics_material.friction)[0]
+        for geom in stored[0].link.geoms
+    ]
+    assert frictions == pytest.approx([3.0, 3.0])
+    assert list(stored[1].link.geoms[0].physics_material.friction)[0] == pytest.approx(1.0)
+
+
+def test_replace_bounding_box_floor_keeps_a_real_mesh_floor(tmp_path: Path):
+    import motrixsim.msd as msd
+
+    from fasim_motrix.ground import replace_bounding_box_floor
+
+    path = _write_usda(
+        tmp_path,
+        "floors.usda",
+        """
+    def Mesh "Floor" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+    )
+    {
+        uniform token physics:approximation = "boundingCube"
+        bool physics:collisionEnabled = 1
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0,1,2,3, 4,7,6,5, 0,4,5,1, 2,6,7,3, 0,3,7,4, 1,5,6,2]
+        point3f[] points = [
+            (-2,-2,-0.04), (2,-2,-0.04), (2,2,-0.04), (-2,2,-0.04),
+            (-2,-2,0.04), (2,-2,0.04), (2,2,0.04), (-2,2,0.04)
+        ]
+    }
+    def Mesh "Deck" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+    )
+    {
+        uniform token physics:approximation = "convexHull"
+        bool physics:collisionEnabled = 1
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0,1,2,3, 4,7,6,5, 0,4,5,1, 2,6,7,3, 0,3,7,4, 1,5,6,2]
+        point3f[] points = [
+            (-0.2,-0.2,0.0), (0.2,-0.2,0.0), (0.2,0.2,0.0), (-0.2,0.2,0.0),
+            (-0.2,-0.2,0.05), (0.2,-0.2,0.05), (0.2,0.2,0.05), (-0.2,0.2,0.05)
+        ]
+    }
+""",
+    )
+    world = msd.from_file(str(path))
+    before = len(world.hierarchy.geoms)
+    assert replace_bounding_box_floor(world) == 1
+    by_name = {g.name: g for g in world.hierarchy.geoms}
+    floor = by_name["/World/Floor"]
+    assert int(floor.collision_mask.collide_group) == 0
+    assert int(floor.collision_mask.collide_with) == 0
+    assert int(by_name["/World/Deck"].collision_mask.collide_group) != 0
+    assert len(world.hierarchy.geoms) == before + 1
