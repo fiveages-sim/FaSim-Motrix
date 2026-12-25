@@ -15,6 +15,8 @@ import numpy as np
 
 from fasim_motrix import log
 from fasim_motrix.camera import apply_isaac_camera
+from fasim_motrix.camera_bridge import CameraBridge
+from fasim_motrix.policy_joints import PolicyJointBridge
 from fasim_motrix.chassis import ChassisBridge, ChassisHostHandle, prestart_chassis_host
 from fasim_motrix.paths import default_fasim_root, discover_envs
 from fasim_motrix.pipeline import load_prepared
@@ -486,6 +488,8 @@ def run_session(profile: RobotProfile, args: Any) -> None:
     ros2_panel = None
     gizmo_panel = None
     sdg_recorder = None
+    camera_bridge = None
+    policy_joints = None
     try:
         if want_chassis:
             # Boot host ROS process (rclpy startup ~0.6s) while USD/model/CM initialize.
@@ -821,6 +825,21 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 sdg_recorder = SdgRecorder(camera_indices)
                 sdg_recorder.bind_scene(sim_services, model, data)
                 sdg_recorder.start()
+                if want_ros2:
+                    camera_bridge = CameraBridge(camera_indices)
+                    try:
+                        camera_bridge.start()
+                    except Exception as exc:
+                        log.detail("cameras", f"ros publish skipped: {exc}")
+                        camera_bridge.close()
+                        camera_bridge = None
+                    policy_joints = PolicyJointBridge(model)
+                    try:
+                        policy_joints.start()
+                    except Exception as exc:
+                        log.detail("joints", f"ros publish skipped: {exc}")
+                        policy_joints.close()
+                        policy_joints = None
                 # Decouple physics from render like Isaac: many phys steps per
                 # display frame so wall physics Hz can track authored dt (e.g. 200).
                 render_fps = 60.0
@@ -856,6 +875,10 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     if _paused():
                         _publish_sim_pose()
                         sdg_recorder.poll(render, model, data, step, sim_t)
+                        if camera_bridge is not None:
+                            camera_bridge.poll(render, paused_for_sdg=sdg_recorder.armed)
+                        if policy_joints is not None:
+                            policy_joints.poll(data)
                         phys_remain = 0.0
                     while phys_remain >= dt and (
                         max_steps is None or step < max_steps
@@ -882,6 +905,10 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     render.sync(data)
                     sync_dt = time.perf_counter() - sync_t0
                     sdg_recorder.poll(render, model, data, step, sim_t)
+                    if camera_bridge is not None:
+                        camera_bridge.poll(render, paused_for_sdg=sdg_recorder.armed)
+                    if policy_joints is not None:
+                        policy_joints.poll(data)
                     if pip_panel is not None:
                         pip_panel.poll()
                     if stats_panel is not None:
@@ -931,6 +958,16 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 ros2_panel.close()
             except Exception as exc:
                 print(f"ros2-ui: stop failed: {exc}")
+        if camera_bridge is not None:
+            try:
+                camera_bridge.close()
+            except Exception as exc:
+                print(f"cameras: stop failed: {exc}")
+        if policy_joints is not None:
+            try:
+                policy_joints.close()
+            except Exception as exc:
+                print(f"joints: stop failed: {exc}")
         if sdg_recorder is not None:
             try:
                 sdg_recorder.close()
