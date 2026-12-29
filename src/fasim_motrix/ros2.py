@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,7 +57,7 @@ def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
     setup = Path(setup_bash).expanduser()
     src_pkg = _find_motrix_r2c_src(setup.resolve().parent.parent)
     py_root = str(src_pkg) if src_pkg is not None else ""
-    py_export = f'export PYTHONPATH="{py_root}:$PYTHONPATH"; ' if py_root else ""
+    py_export = f'export PYTHONPATH="{py_root}:$PYTHONPATH" && ' if py_root else ""
     return [
         "bash",
         "-c",
@@ -66,6 +67,28 @@ def host_bash(setup_bash: str | Path, inner: str) -> list[str]:
         + py_export
         + inner,
     ]
+
+
+def die_with_parent_preexec():
+    """``preexec_fn`` that SIGTERMs a host companion when fasim-motrix dies.
+
+    Companions run in their own sessions, so without this a SIGKILLed Motrix
+    leaves Nav2 / chassis bridge running on the ROS graph. PDEATHSIG fires when
+    the forking *thread* exits, so it is only armed from the main thread.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    parent = os.getpid()
+
+    def _preexec() -> None:
+        try:
+            ctypes.CDLL(None, use_errno=True).prctl(1, 15)  # PR_SET_PDEATHSIG, SIGTERM
+        except Exception:
+            return
+        if os.getppid() != parent:
+            os.kill(os.getpid(), 15)
+
+    return _preexec
 
 
 def resolve_host_ros_env(setup_bash: str | Path) -> dict[str, str]:

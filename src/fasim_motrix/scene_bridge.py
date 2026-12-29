@@ -306,6 +306,7 @@ class SceneBridgeServer:
 
             poses: dict[str, dict[str, Any]] = {}
             with self.data_lock:
+                sim_time = float(self._sim_time_fn())
                 for prim in targets:
                     pos, quat = self.query.get_entity_pose_world(self.data, prim)
                     linear_speed = 0.0
@@ -327,12 +328,14 @@ class SceneBridgeServer:
                         ],
                         "linear_speed": linear_speed,
                     }
-            return {"ok": True, "poses": poses}
+            return {"ok": True, "poses": poses, "sim_time": sim_time}
         if op == "get_relative_pose":
             parent = str(req.get("parent") or "")
             tip = str(req.get("tip") or "")
             with self.data_lock:
-                pos, quat = self.query.get_prim_relative_pose(self.data, parent, tip)
+                pos, quat = self.query.get_prim_relative_pose(
+                    self.data, parent, tip, live=bool(req.get("live", False))
+                )
             return {
                 "ok": True,
                 "position": [float(pos[0]), float(pos[1]), float(pos[2])],

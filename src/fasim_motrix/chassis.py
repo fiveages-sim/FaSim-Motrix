@@ -28,7 +28,12 @@ from typing import Any, Sequence
 import numpy as np
 
 from fasim_motrix import log
-from fasim_motrix.ros2 import host_bash, resolve_host_ros_env, resolve_ros2_setup
+from fasim_motrix.ros2 import (
+    die_with_parent_preexec,
+    host_bash,
+    resolve_host_ros_env,
+    resolve_ros2_setup,
+)
 
 # Galbot Golf / Foxtrot OmniChassis fallback (Physics/physics.usda), used only
 # when the prepared USD has no isaacmecanumwheel joints.
@@ -743,6 +748,7 @@ def prestart_chassis_host(
                     stdout=subprocess.DEVNULL,
                     stderr=err_f,
                     start_new_session=True,
+                    preexec_fn=die_with_parent_preexec(),
                 )
             except Exception:
                 inner = "exec " + subprocess.list2cmdline(args)
@@ -752,6 +758,7 @@ def prestart_chassis_host(
                     stdout=subprocess.DEVNULL,
                     stderr=err_f,
                     start_new_session=True,
+                    preexec_fn=die_with_parent_preexec(),
                 )
         finally:
             err_f.close()

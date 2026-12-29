@@ -328,6 +328,70 @@ def test_fix_zero_erp_inelastic_contacts_uses_impedance_for_stacks(tmp_path: Pat
     assert float(top.get_position(data)[2]) == pytest.approx(0.15, abs=5e-3)
 
 
+def test_fix_zero_erp_contact_stiffness_limits_heavy_stack_sinking(tmp_path: Path):
+    import motrixsim as mx
+    import motrixsim.msd as msd
+
+    crates = "".join(
+        f"""
+    def Xform "crate_{i}" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {{
+        float physics:mass = 10.0
+        double3 xformOp:translate = (0, 0, {0.05 + 0.1 * i})
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Cube "geom" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+        )
+        {{
+            double size = 0.1
+            bool physics:collisionEnabled = 1
+            rel material:binding:physics = </World/PhysMat>
+        }}
+    }}
+"""
+        for i in range(2)
+    )
+    path = _write_usda(
+        tmp_path,
+        "heavy_stack.usda",
+        """
+    def Material "PhysMat" (
+        prepend apiSchemas = ["PhysicsMaterialAPI"]
+    )
+    {
+        float physics:restitution = 0.0
+        float physics:staticFriction = 0.5
+        float physics:dynamicFriction = 0.5
+    }
+"""
+        + crates,
+    )
+
+    def gap_after_settle(**kwargs) -> float:
+        world = msd.from_file(str(path))
+        world.add_ground_plane(0.0)
+        assert fix_zero_erp_contacts(world, **kwargs) == 2
+        spring = world.hierarchy.bodies[0].link.geoms[0].physics_material.contact_model.value.spring
+        if kwargs:
+            assert spring.k == pytest.approx(kwargs["stiffness"])
+            assert spring.d == pytest.approx(kwargs["damping"])
+        model = world.build()
+        model.options.timestep = 0.005
+        data = mx.SceneData(model)
+        for _ in range(400):
+            mx.step(model, data)
+        z0 = float(model.get_body("/World/crate_0").get_position(data)[2])
+        z1 = float(model.get_body("/World/crate_1").get_position(data)[2])
+        return z1 - z0
+
+    soft = gap_after_settle()
+    stiff = gap_after_settle(stiffness=25000.0, damping=300.0)
+    assert stiff == pytest.approx(0.1, abs=1e-3)
+    assert 0.1 - stiff < 0.1 - soft
+
+
 def test_cache_coacd_convex_decompositions_preserves_concavity_mass_and_hits_cache(
     tmp_path: Path,
 ) -> None:

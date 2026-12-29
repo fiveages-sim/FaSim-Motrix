@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 from pathlib import Path
 
 from fasim_motrix.paths import default_fasim_root, discover_envs
-from fasim_motrix.profile import RobotProfile
+from fasim_motrix.profile import RobotProfile, apply_scene_profile_overlay
 from fasim_motrix.registry import list_robots, load_all_profiles, load_profile
 from fasim_motrix.session import run_session
 from fasim_motrix.usd_launch import infer_robot_profile_key_from_usd
@@ -151,6 +152,15 @@ def _build_run_parser(profile: RobotProfile) -> argparse.ArgumentParser:
     )
     parser.add_argument("--headless", action="store_true")
     parser.add_argument(
+        "--realtime",
+        action="store_true",
+        help=(
+            "With --headless, pace physics to wall-clock time (as the render loop does) "
+            "instead of free-running. Use when external controllers / viewers "
+            "(e.g. ovrtx_live_viewer) attach over ROS 2 or SceneBridge."
+        ),
+    )
+    parser.add_argument(
         "--pip-cam",
         action="append",
         default=None,
@@ -256,7 +266,24 @@ def cmd_run(argv: list[str]) -> None:
     rest_parser.add_argument("--robot", default="")
     _, rest = rest_parser.parse_known_args(argv)
     args = parser.parse_args(rest)
+    profile = apply_scene_profile_overlay(profile, getattr(args, "usd", None) or pre_args.usd)
+    # SIGTERM (kill, launcher teardown, parent-death signal) and SIGHUP (closed
+    # terminal) take the Ctrl+C path so run_session stops Nav2 / chassis / companions.
+    for sig in _SHUTDOWN_SIGNALS:
+        signal.signal(sig, _interrupt_on_signal)
     run_session(profile, args)
+
+
+_SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _interrupt_on_signal(signum: int, _frame: object) -> None:
+    # The in-process rclcpp chains its own SIGTERM handler, so one kill can arrive
+    # twice; a second interrupt would abort the teardown halfway. Only SIGKILL
+    # can stop a hung teardown after this.
+    for sig in _SHUTDOWN_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise KeyboardInterrupt(f"signal {signum}")
 
 
 def main(argv: list[str] | None = None) -> None:

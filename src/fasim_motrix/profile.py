@@ -61,6 +61,14 @@ class RobotProfile:
     suppress_link_collisions: tuple[str, ...] = ()
     mimic_spring_stiffness: float | None = None
     mimic_spring_damping: float | None = None
+    # ``contact:`` / ``gripper:`` sections; None keeps the RobotSpec default.
+    contact_stiffness: float | None = None
+    contact_damping: float | None = None
+    gripper_max_kp: float | None = None
+    gripper_max_kv: float | None = None
+    gripper_contact_stiffness: float | None = None
+    gripper_contact_damping: float | None = None
+    gripper_max_friction: float | None = None
     ros2: Ros2Profile = field(default_factory=Ros2Profile)
     chassis: ChassisConfig = field(default_factory=ChassisConfig)
     source_path: Path | None = None
@@ -69,6 +77,21 @@ class RobotProfile:
         root = fasim_root.resolve()
         robot_usd = (root / self.robot_usd).resolve() if self.robot_usd else None
         env_dir = (root / self.env_dir).resolve() if self.env_dir else None
+        physics_overrides = {
+            name: getattr(self, name)
+            for name in (
+                "mimic_spring_stiffness",
+                "mimic_spring_damping",
+                "contact_stiffness",
+                "contact_damping",
+                "gripper_max_kp",
+                "gripper_max_kv",
+                "gripper_contact_stiffness",
+                "gripper_contact_damping",
+                "gripper_max_friction",
+            )
+            if getattr(self, name) is not None
+        }
         return RobotSpec(
             name=self.key,
             fasim_root=root,
@@ -92,12 +115,7 @@ class RobotProfile:
             ),
             wheel_velocity_gain=float(self.chassis.wheel_velocity_gain),
             disable_self_collision_links=tuple(self.disable_self_collision_links),
-            **({
-                "mimic_spring_stiffness": self.mimic_spring_stiffness,
-            } if self.mimic_spring_stiffness is not None else {}),
-            **({
-                "mimic_spring_damping": self.mimic_spring_damping,
-            } if self.mimic_spring_damping is not None else {}),
+            **physics_overrides,
         )
 
 
@@ -193,6 +211,13 @@ def profile_from_dict(data: dict[str, Any], *, source_path: Path | None = None) 
         ),
         mimic_spring_stiffness=_opt_float(data, "mimic", "spring_stiffness"),
         mimic_spring_damping=_opt_float(data, "mimic", "spring_damping"),
+        contact_stiffness=_opt_float(data, "contact", "stiffness"),
+        contact_damping=_opt_float(data, "contact", "damping"),
+        gripper_max_kp=_opt_float(data, "gripper", "max_kp"),
+        gripper_max_kv=_opt_float(data, "gripper", "max_kv"),
+        gripper_contact_stiffness=_opt_float(data, "gripper", "contact_stiffness"),
+        gripper_contact_damping=_opt_float(data, "gripper", "contact_damping"),
+        gripper_max_friction=_opt_float(data, "gripper", "max_friction"),
         ros2=_parse_ros2(data.get("ros2")),
         chassis=chassis_config_from_dict(data.get("chassis")),
         source_path=source_path,
@@ -206,3 +231,51 @@ def load_profile_file(path: Path) -> RobotProfile:
     if not isinstance(data, dict):
         raise ValueError(f"robot profile must be a mapping: {path}")
     return profile_from_dict(data, source_path=path)
+
+
+_SCENE_OVERLAY_NAME = "motrix_profile.yaml"
+_SCENE_OVERLAY_FIELDS = (
+    ("contact", "stiffness", "contact_stiffness"),
+    ("contact", "damping", "contact_damping"),
+    ("gripper", "max_kp", "gripper_max_kp"),
+    ("gripper", "max_kv", "gripper_max_kv"),
+    ("gripper", "contact_stiffness", "gripper_contact_stiffness"),
+    ("gripper", "contact_damping", "gripper_contact_damping"),
+    ("gripper", "max_friction", "gripper_max_friction"),
+)
+
+
+def find_scene_profile_overlay(usd_path: Path | None) -> Path | None:
+    """Return the nearest ``motrix_profile.yaml`` above a scene USD, if any."""
+    if usd_path is None:
+        return None
+    start = Path(usd_path).expanduser().resolve()
+    folder = start.parent if start.suffix else start
+    for parent in (folder, *folder.parents):
+        candidate = parent / _SCENE_OVERLAY_NAME
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def apply_scene_profile_overlay(profile: RobotProfile, usd_path: Path | None) -> RobotProfile:
+    """Apply a scene-local contact/gripper overlay without changing the shared robot profile."""
+    from dataclasses import replace
+
+    import yaml
+
+    overlay_path = find_scene_profile_overlay(usd_path)
+    if overlay_path is None or profile.key != "fiveages_w2":
+        return profile
+    data = yaml.safe_load(overlay_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"scene Motrix overlay must be a mapping: {overlay_path}")
+    updates: dict[str, float] = {}
+    for section, key, field_name in _SCENE_OVERLAY_FIELDS:
+        value = _opt_float(data, section, key)
+        if value is not None:
+            updates[field_name] = value
+    if not updates:
+        return profile
+    print(f"[fasim] scene profile overlay {overlay_path}", flush=True)
+    return replace(profile, **updates)

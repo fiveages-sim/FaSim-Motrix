@@ -1176,11 +1176,11 @@ def settle_named_rigid_bodies(stage, prefixes: tuple[str, ...] = ("test_tube_rac
     return len(names)
 
 
-def _default_impedance_contact_model(msd):
+def _default_impedance_contact_model(msd, *, stiffness: float = 2500.0, damping: float = 100.0):
     """Build Motrix's MuJoCo-style compliant contact model for inelastic collisions."""
     sd = msd.StiffnessDamping()
-    sd.k = 2500.0
-    sd.d = 100.0
+    sd.k = float(stiffness)
+    sd.d = float(damping)
     imp = msd.Impedance()
     imp.d0 = 0.9
     imp.dmax = 0.95
@@ -1193,7 +1193,13 @@ def _default_impedance_contact_model(msd):
     return msd.ConstraintForceModel.impedance(isp)
 
 
-def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
+def fix_zero_erp_contacts(
+    world,
+    *,
+    erp: float = 0.2,
+    stiffness: float = 2500.0,
+    damping: float = 100.0,
+) -> int:
     """Repair ``usd2msd`` zero-ERP ``ConstraintForceModel.hard`` contacts.
 
     ``usd2msd`` converts any USD collider with an authored ``physics:restitution``
@@ -1205,6 +1211,10 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
     For inelastic contacts (``bounciness <= 0``), convert to Motrix's native
     ``ConstraintForceModel.impedance`` spring-damper model.  For elastic contacts
     (``bounciness > 0``), keep ``ConstraintForceModel.hard`` with positive ``erp``.
+
+    ``stiffness`` must stay high enough for heavy stacked props: at k=2500 a
+    10 kg nested crate sinks ~4 mm into the one below and its lips jam, so
+    lifting one end takes over twice the rigid-body force.
     """
     import motrixsim.msd as msd
 
@@ -1224,7 +1234,9 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
             return
         bounciness = float(val.get("bounciness", 0.0))
         if bounciness <= 0.0:
-            pm.contact_model = _default_impedance_contact_model(msd)
+            pm.contact_model = _default_impedance_contact_model(
+                msd, stiffness=stiffness, damping=damping
+            )
             fixed_imp += 1
         else:
             pm.contact_model = msd.ConstraintForceModel.hard(bounciness, float(erp))
@@ -1241,7 +1253,8 @@ def fix_zero_erp_contacts(world, *, erp: float = 0.2) -> int:
     if fixed:
         log.detail(
             "collision",
-            f"zero-erp hard contacts -> impedance={fixed_imp}, hard(erp={erp:g})={fixed_hard}",
+            f"zero-erp hard contacts -> impedance={fixed_imp} (k={stiffness:g}, d={damping:g}), "
+            f"hard(erp={erp:g})={fixed_hard}",
         )
     return fixed
 

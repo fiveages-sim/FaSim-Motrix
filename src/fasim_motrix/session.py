@@ -42,6 +42,37 @@ from fasim_motrix.usd_launch import (
 _UNSET_FSM = object()
 
 
+def _accumulate_physics_time(remaining: float, elapsed_wall: float) -> float:
+    """Keep all elapsed wall time so transient stalls are recovered by fixed steps."""
+    return max(0.0, float(remaining)) + max(0.0, float(elapsed_wall))
+
+
+# Rendered frames the viewer loop tries to keep up even while physics is behind.
+_MIN_RENDER_FPS = 20.0
+# Longest physics debt the render loop pays back. A larger backlog (window drag,
+# a GPU stall) is dropped so the sim resumes near real time instead of racing.
+_MAX_PHYSICS_DEBT_S = 0.25
+
+
+def _render_catchup_budget_s(
+    debt_s: float,
+    render_dt: float,
+    last_sync_s: float,
+    last_overhead_s: float,
+) -> float:
+    """Wall time the render loop may spend on physics before drawing again.
+
+    Keeps real time while ``render.sync`` plus one frame of physics fit in
+    ``render_dt``. Otherwise physics yields early enough for about
+    ``_MIN_RENDER_FPS``, accepting a lower RTF. At least one 200 Hz step of
+    budget keeps the simulation moving.
+    """
+    frame_s = max(float(render_dt), 1.0 / _MIN_RENDER_FPS)
+    budget = frame_s - max(0.0, float(last_sync_s)) - max(0.0, float(last_overhead_s))
+    budget = max(budget, 0.005)
+    return min(max(0.0, float(debt_s)), budget)
+
+
 def _variant_cli_to_dict(profile: RobotProfile, args: Any) -> dict[str, str | None]:
     """Map argparse attrs (physics, ee, …) onto FaSim variantSet names."""
     out: dict[str, str | None] = {}
@@ -861,12 +892,29 @@ def run_session(profile: RobotProfile, args: Any) -> None:
 
         if getattr(args, "headless", False):
             _startup_summary()
+            realtime = bool(getattr(args, "realtime", False))
+            if realtime:
+                log.detail("headless", f"real-time pacing at {1.0 / dt:.0f} Hz")
+            phys_remain = 0.0
+            phys_t0 = time.monotonic()
             step = 0
-            while max_steps is None or step < max_steps:
-                _step_once()
-                if scene_bridge is not None:
-                    scene_bridge.drain_actions(_step_once)
-                step += 1
+            try:
+                while max_steps is None or step < max_steps:
+                    if realtime:
+                        now = time.monotonic()
+                        phys_remain = _accumulate_physics_time(phys_remain, now - phys_t0)
+                        phys_t0 = now
+                        if phys_remain < dt:
+                            time.sleep(dt - phys_remain)
+                            continue
+                        phys_remain -= dt
+                    _step_once()
+                    if scene_bridge is not None:
+                        scene_bridge.drain_actions(_step_once)
+                    step += 1
+            except KeyboardInterrupt:
+                log.detail("headless", "interrupted; shutting down")
+                return
             if getattr(args, "grip", None) is not None or want_ros2:
                 q = np.asarray(data.dof_pos).reshape(-1)
                 print("dof_pos (first 14):", q[:14])
@@ -998,12 +1046,16 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     if missing:
                         log.debug("gizmos", "no link for " + ", ".join(sorted(missing)))
                 _startup_summary(render_startup_dt)
-                # Decouple physics from render like Isaac: many phys steps per
-                # display frame so wall physics Hz can track authored dt (e.g. 200).
+                # Decouple fixed-step physics from rendering. Physics pays back the
+                # wall-time debt, but yields early enough to keep drawing at about
+                # _MIN_RENDER_FPS when the machine cannot do both; RTF then drops
+                # below 1 instead of the viewer freezing. Backlog beyond
+                # _MAX_PHYSICS_DEBT_S is dropped.
                 render_dt = 1.0 / render_fps
-                # Allow physics catch-up up to 50 ms/frame (10 steps @ 200 Hz) so
-                # slower quality frames (~25 ms) do not drop wall time and cap RTF.
-                max_catchup_dt = max(render_dt, 0.05)
+                last_sync_s = 0.0
+                last_overhead_s = 0.0
+                dropped_debt_s = 0.0
+                last_drop_log = 0.0
                 # FASIM_MOTRIX_PERF_LOG=1 prints frame-gap breakdowns + FSM
                 # changes, to tell UI stalls from control / render stalls.
                 perf_log = os.environ.get("FASIM_MOTRIX_PERF_LOG", "").strip().lower() not in (
@@ -1018,7 +1070,7 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                 last_frame_start = time.monotonic()
                 last_perf_fsm: Any = _UNSET_FSM
                 last_slow_log = 0.0
-                phys_remain = dt
+                phys_remain = 0.0
                 phys_t0 = time.monotonic()
                 step = 0
                 if stats_panel is not None:
@@ -1027,13 +1079,31 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                     render_t0 = time.monotonic()
                     frame_gap = render_t0 - last_frame_start
                     last_frame_start = render_t0
-                    phys_remain += min(render_t0 - phys_t0, max_catchup_dt)
+                    phys_remain = _accumulate_physics_time(
+                        phys_remain, render_t0 - phys_t0
+                    )
                     phys_t0 = render_t0
+                    if phys_remain > _MAX_PHYSICS_DEBT_S:
+                        dropped_debt_s += phys_remain - _MAX_PHYSICS_DEBT_S
+                        phys_remain = _MAX_PHYSICS_DEBT_S
+                        if render_t0 - last_drop_log >= 5.0:
+                            last_drop_log = render_t0
+                            log.detail(
+                                "render",
+                                f"physics behind real time; dropped {dropped_debt_s:.2f}s "
+                                "of backlog so the viewer keeps drawing",
+                            )
+                            dropped_debt_s = 0.0
+                    catchup_budget = _render_catchup_budget_s(
+                        phys_remain, render_dt, last_sync_s, last_overhead_s
+                    )
                     ctrl_t0 = time.perf_counter()
                     frame_steps = 0
                     while phys_remain >= dt and (
                         max_steps is None or step < max_steps
                     ):
+                        if frame_steps and time.perf_counter() - ctrl_t0 >= catchup_budget:
+                            break
                         _step_once()
                         step += 1
                         frame_steps += 1
@@ -1052,10 +1122,14 @@ def run_session(profile: RobotProfile, args: Any) -> None:
                         sync_t0 = time.perf_counter()
                         render.sync(data)
                         sync_dt = time.perf_counter() - sync_t0
+                    last_sync_s = sync_dt
                     if pip_panel is not None:
                         pip_panel.poll()
                     if stats_panel is not None:
                         stats_panel.tick(step, sim_t_box[0])
+                    last_overhead_s = max(
+                        0.0, time.monotonic() - render_t0 - ctrl_dt - sync_dt
+                    )
                     if perf_log:
                         fsm = (ros2_ui_state or {}).get("fsm")
                         if fsm != last_perf_fsm:

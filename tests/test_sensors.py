@@ -16,6 +16,8 @@ from fasim_motrix.sensors import attach_usd_cameras, read_usd_camera_resolutions
 from fasim_motrix.session import (
     PipCameraPanel,
     SimStatsPanel,
+    _accumulate_physics_time,
+    _render_catchup_budget_s,
     _build_render_blueprint,
     _parse_camera_resolution,
 )
@@ -600,3 +602,18 @@ def test_sim_stats_panel_uses_sliding_window_rtf_and_excludes_startup_delay() ->
     lines = dict(line.split(None, 1) for line in state["text"].splitlines())
     assert lines["physics"] == "200.0 Hz"
     assert lines["RTF"] == "1.00 x"
+
+
+def test_physics_clock_keeps_full_wall_time_debt_after_stall() -> None:
+    remaining = _accumulate_physics_time(0.003, 0.2)
+    assert remaining == pytest.approx(0.203)
+    assert _accumulate_physics_time(remaining, -1.0) == pytest.approx(remaining)
+
+
+def test_render_catchup_keeps_realtime_when_a_frame_fits_and_yields_when_not() -> None:
+    # 30 fps frames: sync 10 ms + overhead 3 ms leaves room for the full 33 ms of physics.
+    assert _render_catchup_budget_s(0.033, 1 / 30, 0.010, 0.003) == pytest.approx(0.033)
+    # A 45 ms sync cannot reach 20 fps; physics still gets a 5 ms slice so the sim moves.
+    assert _render_catchup_budget_s(0.20, 1 / 30, 0.045, 0.003) == pytest.approx(0.005)
+    # A 30 ms sync leaves 20 ms, enough for about 20 fps while physics falls behind.
+    assert _render_catchup_budget_s(0.20, 1 / 30, 0.030, 0.0) == pytest.approx(0.020)

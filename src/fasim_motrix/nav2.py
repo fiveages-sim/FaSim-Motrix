@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from fasim_motrix import log
 from fasim_motrix.ros2 import (
+    die_with_parent_preexec,
     host_bash,
     resolve_host_executable,
     resolve_host_ros_env,
@@ -198,6 +199,7 @@ class Nav2HostProcess:
                 "stdout": log_file,
                 "stderr": subprocess.STDOUT,
                 "start_new_session": True,
+                "preexec_fn": die_with_parent_preexec(),
             }
             if spawn_env is not None:
                 popen_kwargs["env"] = spawn_env

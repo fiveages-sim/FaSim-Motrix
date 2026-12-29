@@ -5,8 +5,12 @@ from __future__ import annotations
 import motrixsim.msd as msd
 import pytest
 
+from pathlib import Path
+
 from fasim_motrix.collisions import tune_gripper_finger_contacts
 from fasim_motrix.joints import normalize_gripper_actuators
+from fasim_motrix.profile import apply_scene_profile_overlay, profile_from_dict
+from fasim_motrix.spec import RobotSpec
 
 
 def _make_actuator(
@@ -114,3 +118,54 @@ def test_tune_gripper_finger_contacts_updates_finger_pads_only() -> None:
     assert finger_vis.physics_material.friction[0] == pytest.approx(1.0)
     assert crate_wall.priority == 0
     assert crate_wall.physics_material.friction[0] == pytest.approx(0.6)
+
+
+def test_profile_contact_and_gripper_sections_override_spec_defaults() -> None:
+    defaults = RobotSpec()
+    plain = profile_from_dict({"key": "plain"}).to_spec(Path("/tmp"))
+    assert plain.contact_stiffness == defaults.contact_stiffness
+    assert plain.gripper_max_kp == defaults.gripper_max_kp
+    assert plain.gripper_max_friction == defaults.gripper_max_friction
+
+    spec = profile_from_dict(
+        {
+            "key": "tuned",
+            "contact": {"stiffness": 25000, "damping": 300},
+            "gripper": {"max_kp": 60000, "max_kv": 1500, "max_friction": 0.8},
+            "mimic": {"spring_stiffness": 1.0e5},
+        }
+    ).to_spec(Path("/tmp"))
+    assert spec.contact_stiffness == pytest.approx(25000.0)
+    assert spec.contact_damping == pytest.approx(300.0)
+    assert spec.gripper_max_kp == pytest.approx(60000.0)
+    assert spec.gripper_max_kv == pytest.approx(1500.0)
+    assert spec.gripper_max_friction == pytest.approx(0.8)
+    assert spec.gripper_contact_stiffness == defaults.gripper_contact_stiffness
+    assert spec.mimic_spring_stiffness == pytest.approx(1.0e5)
+    assert spec.mimic_spring_damping == defaults.mimic_spring_damping
+
+
+def test_scene_overlay_overrides_only_the_opened_w2_scene(tmp_path: Path) -> None:
+    scene = tmp_path / "project" / "env" / "scene.usda"
+    scene.parent.mkdir(parents=True)
+    scene.write_text("#usda 1.0\n", encoding="utf-8")
+    (tmp_path / "project" / "motrix_profile.yaml").write_text(
+        "contact:\n  stiffness: 25000\n  damping: 300\n"
+        "gripper:\n  max_kp: 60000\n  max_kv: 1500\n  max_friction: 0.8\n",
+        encoding="utf-8",
+    )
+    base = profile_from_dict({"key": "fiveages_w2"})
+    tuned = apply_scene_profile_overlay(base, scene).to_spec(Path("/tmp"))
+    assert tuned.contact_stiffness == pytest.approx(25000.0)
+    assert tuned.contact_damping == pytest.approx(300.0)
+    assert tuned.gripper_max_kp == pytest.approx(60000.0)
+    assert tuned.gripper_max_kv == pytest.approx(1500.0)
+    assert tuned.gripper_max_friction == pytest.approx(0.8)
+
+    other = profile_from_dict({"key": "fiveages_w2"})
+    untouched = apply_scene_profile_overlay(other, tmp_path / "elsewhere" / "scene.usda")
+    assert untouched.contact_stiffness is None
+    assert untouched.gripper_max_kp is None
+
+    other_robot = apply_scene_profile_overlay(profile_from_dict({"key": "unitree_g1d"}), scene)
+    assert other_robot.contact_stiffness is None

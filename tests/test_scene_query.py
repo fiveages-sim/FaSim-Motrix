@@ -14,10 +14,19 @@ import pytest
 from fasim_motrix.scene_bridge import SceneBridgeServer
 from fasim_motrix.scene_query import MotrixSceneQuery
 
-_PROJECT_DIR = Path(
-    "/home/fiveages/libraries/FaSim-Isaac/environment/fa-project-usd"
-    "/Fiveages/2026-11 Standard Moving Boxes"
+_PROJECT_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "FaSim-Isaac"
+    / "environment"
+    / "fa-project-usd"
+    / "Fiveages"
+    / "2026-11 Standard Moving Boxes"
 )
+if not _PROJECT_DIR.is_dir():
+    _PROJECT_DIR = Path(
+        "/home/fiveages/libraries/FaSim-Isaac/environment/fa-project-usd"
+        "/Fiveages/2026-11 Standard Moving Boxes"
+    )
 _CRATE_USD = _PROJECT_DIR / "object" / "box_600_400_230" / "crate_gray.usda"
 _PALLET_USD = _PROJECT_DIR / "object" / "pallet.usdc"
 
@@ -166,6 +175,13 @@ def test_scene_bridge_unix_socket_rpc_and_actions(tmp_path: Path) -> None:
         assert rel["ok"] is True
         assert len(rel["position"]) == 3
         assert len(rel["orientation"]) == 4
+        rel_live = _unix_rpc(
+            sock_path,
+            {"op": "get_relative_pose", "parent": "/PlasticCrate",
+             "tip": "/PlasticCrate/handle_02", "live": True},
+        )
+        assert rel_live["ok"] is True
+        assert rel_live["position"] == pytest.approx(rel["position"], abs=1e-5)
 
         local = _unix_rpc(sock_path, {"op": "get_local_xform", "prim": "/PlasticCrate/handle_02"})
         assert local["ok"] is True

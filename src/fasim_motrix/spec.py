@@ -66,6 +66,9 @@ class RobotSpec:
     mimic_spring_stiffness: float = 5.0e4
     mimic_spring_damping: float = 1.0e3
     convert_mimic: bool = True
+    # Impedance used for USD zero-erp inelastic contacts (props, crates, robot links).
+    contact_stiffness: float = 2500.0
+    contact_damping: float = 100.0
     gripper_max_kp: float | None = 8000.0
     gripper_max_kv: float | None = 150.0
     gripper_contact_stiffness: float | None = 25000.0

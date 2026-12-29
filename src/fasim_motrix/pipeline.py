@@ -453,7 +453,11 @@ def build_model(
 
     stage = Usd.Stage.Open(str(usd_path))
     apply_usd_collision_groups(world, stage)
-    fix_zero_erp_contacts(world)
+    fix_zero_erp_contacts(
+        world,
+        stiffness=spec.contact_stiffness,
+        damping=spec.contact_damping,
+    )
     fix_physx_contact_offsets(world, stage)
     tune_gripper_finger_contacts(
         world,
